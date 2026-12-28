@@ -42,7 +42,7 @@ from .common import opportunity_payload
 router = APIRouter()
 
 CODE = re.compile(r"^[A-Za-z0-9]{4,16}$")
-DEFAULT_OG_IMAGE = "/twual-hero.png"
+DEFAULT_OG_IMAGE = "/og.png"
 
 
 def _frontend() -> str:
