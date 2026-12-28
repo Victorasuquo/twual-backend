@@ -2,15 +2,17 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from app.config import get_settings
 from app.main import app
 
 
-def test_runner_account_and_profile_loop() -> None:
+def test_runner_account_and_profile_loop(monkeypatch) -> None:
+    monkeypatch.setattr(get_settings(), "expose_dev_tokens", True)
     email = f"runner-{uuid4()}@example.com"
     with TestClient(app) as client:
         response = client.post(
             "/api/v1/auth/register",
-            json={"email": email, "full_name": "Integration Runner", "password": "password123"},
+            json={"email": email, "full_name": "Integration Runner", "password": "password123", "accept_terms": True},
         )
         assert response.status_code == 201
         body = response.json()

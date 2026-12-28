@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
@@ -9,6 +10,21 @@ from .config import get_settings
 
 class Base(DeclarativeBase):
     pass
+
+
+def unique_prepared_statement_name() -> str:
+    """PgBouncer (transaction mode) may route each statement to a different server
+    connection, so prepared statement names must never collide across clients."""
+    return f"__asyncpg_{uuid4()}__"
+
+
+def uses_transaction_pooler(url: str) -> bool:
+    """Supabase's transaction pooler (Supavisor/PgBouncer) listens on port 6543."""
+    try:
+        port = urlsplit(url).port
+    except ValueError:
+        return False
+    return port == 6543
 
 
 def database_engine_config(raw_url: str | None = None) -> tuple[str, dict]:
@@ -24,6 +40,11 @@ def database_engine_config(raw_url: str | None = None) -> tuple[str, dict]:
         sslmode = query.pop("sslmode", None)
         if sslmode in {"require", "verify-ca", "verify-full"}:
             connect_args["ssl"] = "require"
+        if uses_transaction_pooler(url):
+            # https://docs.sqlalchemy.org/en/20/dialects/postgresql.html#prepared-statement-name-with-pgbouncer
+            connect_args["statement_cache_size"] = 0
+            connect_args["prepared_statement_cache_size"] = 0
+            connect_args["prepared_statement_name_func"] = unique_prepared_statement_name
         url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(query), parsed.fragment))
     return url, connect_args
 

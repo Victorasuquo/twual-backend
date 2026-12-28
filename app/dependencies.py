@@ -22,11 +22,12 @@ async def current_user(
     try:
         payload = decode_access_token(credentials.credentials)
         user_id = str(UUID(payload["sub"]))
-    except (KeyError, ValueError, jwt.PyJWTError) as exc:
+    except (KeyError, ValueError, TypeError, jwt.PyJWTError) as exc:
         raise HTTPException(status_code=401, detail="Invalid access token") from exc
     user = await db.scalar(select(User).where(User.id == user_id))
-    if not user:
-        raise HTTPException(status_code=401, detail="User not found")
+    # One message for every rejection so a token cannot be used to probe account state.
+    if not user or user.deleted_at is not None or int(user.token_version or 0) != payload["ver"]:
+        raise HTTPException(status_code=401, detail="Invalid access token")
     return user
 
 
