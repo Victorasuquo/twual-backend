@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import re
 
 import httpx
 
@@ -98,15 +99,62 @@ async def initialize_paystack_transaction_legacy(email: str, user_id: str, plan_
         return response.json()["data"]
 
 
-async def send_resend_email(recipient: str, subject: str, html: str) -> tuple[str | None, str]:
+class ResendError(Exception):
+    """A Resend API failure. `retryable` is True for 429, 5xx and network errors."""
+
+    def __init__(self, message: str, *, status_code: int | None = None, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retryable = retryable
+
+
+async def send_resend_email(
+    recipient: str,
+    subject: str,
+    html: str,
+    *,
+    text: str | None = None,
+    from_email: str | None = None,
+    reply_to: str | None = None,
+    headers: dict[str, str] | None = None,
+    tags: dict[str, str] | None = None,
+    idempotency_key: str | None = None,
+) -> tuple[str | None, str]:
+    """Send one email through Resend. Returns (message_id, "sent").
+
+    Returns (None, "skipped_not_configured") when no API key is set (development only; production
+    config validation requires RESEND_API_KEY). Raises ResendError on failure, with
+    `retryable=True` for rate limits (429), server errors (5xx) and network failures.
+    """
     settings = get_settings()
     if not settings.resend_api_key:
         return None, "skipped_not_configured"
-    async with httpx.AsyncClient(timeout=20) as client:
-        response = await client.post(
-            "https://api.resend.com/emails",
-            json={"from": settings.resend_from_email, "to": [recipient], "subject": subject, "html": html},
-            headers={"Authorization": f"Bearer {settings.resend_api_key}", "Content-Type": "application/json"},
-        )
-        response.raise_for_status()
-        return response.json().get("id"), "sent"
+    payload: dict = {"from": from_email or settings.resend_from_email, "to": [recipient], "subject": subject, "html": html}
+    if text:
+        payload["text"] = text
+    reply = reply_to if reply_to is not None else settings.resend_reply_to
+    if reply:
+        payload["reply_to"] = reply
+    if headers:
+        payload["headers"] = headers
+    if tags:
+        # Resend tag names/values allow only ASCII letters, numbers, underscores and dashes.
+        clean = lambda value: re.sub(r"[^A-Za-z0-9_-]", "_", str(value))[:256]
+        payload["tags"] = [{"name": clean(name), "value": clean(value)} for name, value in tags.items()]
+    request_headers = {"Authorization": f"Bearer {settings.resend_api_key}", "Content-Type": "application/json"}
+    if idempotency_key:
+        request_headers["Idempotency-Key"] = idempotency_key[:256]
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.post("https://api.resend.com/emails", json=payload, headers=request_headers)
+    except httpx.HTTPError as exc:
+        raise ResendError(f"Resend request failed: {exc.__class__.__name__}", retryable=True) from exc
+    if response.status_code >= 400:
+        retryable = response.status_code == 429 or response.status_code >= 500
+        detail = response.text[:500]
+        raise ResendError(f"Resend returned {response.status_code}: {detail}", status_code=response.status_code, retryable=retryable)
+    try:
+        message_id = response.json().get("id")
+    except ValueError:
+        message_id = None
+    return message_id, "sent"
