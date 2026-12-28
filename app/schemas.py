@@ -1,6 +1,9 @@
 from datetime import datetime
+from typing import Literal
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, EmailStr, Field
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, EmailStr, Field, field_validator
+
+from . import taxonomy
 
 
 class RegisterRequest(BaseModel):
@@ -34,9 +37,26 @@ class MoveRequest(BaseModel):
     notes: str | None = Field(default=None, max_length=2000)
 
 
+class MoveOpportunityBrief(BaseModel):
+    id: str
+    title: str
+    category: str
+    deadline: datetime | None = None
+    share_code: str | None = None
+
+
 class MoveResponse(MoveRequest):
     id: str
     opportunity_id: str
+    updated_at: datetime | None = None
+    opportunity: MoveOpportunityBrief | None = None
+
+
+class MoveStepResponse(BaseModel):
+    id: str
+    status: str
+    notes: str | None = None
+    created_at: datetime
 
 
 class FeedbackRequest(BaseModel):
@@ -63,17 +83,104 @@ class NotificationResponse(BaseModel):
     created_at: datetime
 
 
+def _clean_list(values: list[str] | None, *, limit: int, max_len: int) -> list[str] | None:
+    if values is None:
+        return None
+    seen: list[str] = []
+    for value in values:
+        value = str(value).strip()[:max_len]
+        if value and value.lower() not in {item.lower() for item in seen}:
+            seen.append(value)
+    return seen[:limit]
+
+
 class ProfileUpdate(BaseModel):
+    """Partial profile update: only the fields sent are changed (exclude_unset)."""
+
+    nationality: str | None = Field(default=None, max_length=80)
+    location: str | None = Field(default=None, max_length=120)
+    career_stage: str | None = None
+    education_level: str | None = None
+    interests: list[str] | None = None
+    skills: list[str] | None = None
+    constraints: dict | None = None
+
+    @field_validator("interests")
+    @classmethod
+    def _interests(cls, values: list[str] | None) -> list[str] | None:
+        values = _clean_list(values, limit=40, max_len=80)
+        if values is None:
+            return None
+        slugs: list[str] = []
+        for value in values:
+            slug = taxonomy.normalise_interest(value)
+            if not slug:
+                raise ValueError(f"Unknown interest '{value}'. Choose categories or tags from /taxonomy")
+            if slug not in slugs:
+                slugs.append(slug)
+        return slugs
+
+    @field_validator("skills")
+    @classmethod
+    def _skills(cls, values: list[str] | None) -> list[str] | None:
+        return _clean_list(values, limit=60, max_len=60)
+
+    @field_validator("career_stage")
+    @classmethod
+    def _stage(cls, value: str | None) -> str | None:
+        if not value:
+            return None
+        slug = taxonomy.normalise_career_stage(value)
+        if not slug:
+            raise ValueError("Unknown career stage. Choose one from /taxonomy")
+        return slug
+
+    @field_validator("education_level")
+    @classmethod
+    def _education(cls, value: str | None) -> str | None:
+        if not value:
+            return None
+        slug = taxonomy.slugify(value)
+        if slug not in taxonomy.EDUCATION_SLUGS:
+            raise ValueError("Unknown education level. Choose one from /taxonomy")
+        return slug
+
+    @field_validator("nationality", "location")
+    @classmethod
+    def _strip(cls, value: str | None) -> str | None:
+        return value.strip() or None if value else None
+
+
+class ProfileResponse(BaseModel):
+    id: str | None = None
     nationality: str | None = None
     location: str | None = None
     career_stage: str | None = None
+    education_level: str | None = None
     interests: list[str] = Field(default_factory=list)
     skills: list[str] = Field(default_factory=list)
     constraints: dict = Field(default_factory=dict)
+    completion_percent: int = 0
+
+
+class ResumeApplyRequest(BaseModel):
+    skills: list[str] | None = None
+    interests: list[str] | None = None
+    career_stage: str | None = None
+    education_level: str | None = None
+
+    _interests = field_validator("interests")(ProfileUpdate._interests.__func__)
+    _skills = field_validator("skills")(ProfileUpdate._skills.__func__)
+    _stage = field_validator("career_stage")(ProfileUpdate._stage.__func__)
+    _education = field_validator("education_level")(ProfileUpdate._education.__func__)
 
 
 class OnboardingResponse(BaseModel):
     completion_percent: int
+    nationality: str | None = None
+    location: str | None = None
+    career_stage: str | None = None
+    education_level: str | None = None
     missing_fields: list[str] = Field(default_factory=list)
     can_enter_line: bool
     interests: list[str] = Field(default_factory=list)
@@ -118,7 +225,30 @@ class OpportunityResponse(OpportunityCreate):
     application_steps: list[str] = Field(default_factory=list)
     matched_factors: list[str] = Field(default_factory=list)
     missing_requirements: list[str] = Field(default_factory=list)
-    is_locked: bool = False
+    is_locked: bool = False  # saved in the Runner's Locker
+    share_code: str | None = None
+    sponsored: bool = False
+    published_at: datetime | None = None
+    organisation: dict | None = None  # {id, name, slug, logo_url, verified}
+    locked: Literal[False] = False  # quota teaser flag; full items are never locked
+
+
+class LineTeaser(BaseModel):
+    """An opportunity beyond today's free quota: enough to tempt, nothing to act on."""
+
+    id: str
+    locked: Literal[True] = True
+    category: str
+    location: str
+    deadline: datetime | None = None
+    organisation: dict | None = None  # {name, logo_url}
+    title_hint: str
+
+
+class LineResponse(BaseModel):
+    items: list[OpportunityResponse | LineTeaser]
+    quota: dict
+    next_offset: int | None = None
 
 
 class OrganisationCreate(BaseModel):
