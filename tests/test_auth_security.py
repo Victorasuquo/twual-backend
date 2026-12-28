@@ -342,10 +342,11 @@ def test_metrics_requires_bearer_token(client, settings) -> None:
 
 def test_metrics_use_route_templates(client, settings) -> None:
     settings.set(metrics_enabled=True, metrics_token="")
-    client.get(f"/api/v1/opportunities/{uuid4()}")
+    code = uuid4().hex[:8]
+    client.get(f"/api/v1/public/opportunities/{code}")
     body = client.get("/api/v1/metrics").text
-    assert 'path="/opportunities/{opportunity_id}"' in body
-    assert f"/opportunities/{uuid4()}" not in body
+    assert 'path="/public/opportunities/{share_code}"' in body
+    assert f"/public/opportunities/{code}" not in body
 
 
 def test_docs_disabled_in_production(monkeypatch) -> None:

@@ -41,7 +41,7 @@ def test_runner_account_and_profile_loop(monkeypatch) -> None:
 
         line = client.get("/api/v1/line?search=fellowship&limit=10", headers={"Authorization": f"Bearer {body['access_token']}"})
         assert line.status_code == 200
-        assert isinstance(line.json(), list)
+        assert isinstance(line.json()["items"], list) and "quota" in line.json()
 
         notifications = client.get("/api/v1/notifications", headers={"Authorization": f"Bearer {body['access_token']}"})
         assert notifications.status_code == 200

@@ -305,11 +305,20 @@ def _ts(value: datetime | None) -> float:
 
 
 def _interest_match(reel_tags: list, title: str, interests: list[str]) -> bool:
+    """Profile interests are taxonomy slugs (e.g. "software-engineering"); reel tags are free text
+    from organisations (e.g. "Tech"). Compare normalised slugs and the human labels."""
     if not interests:
         return False
-    tags = [str(tag).lower() for tag in reel_tags or []]
+    from ..taxonomy import interest_label, normalise_interest, slugify
+
+    wanted = {slugify(value) for value in interests} | {slugify(interest_label(value)) for value in interests}
+    tag_slugs = {slugify(str(tag)) for tag in reel_tags or []} | {
+        slug for slug in (normalise_interest(str(tag)) for tag in reel_tags or []) if slug
+    }
+    if wanted & tag_slugs or any(w and t and (w in t or t in w) for w in wanted for t in tag_slugs):
+        return True
     lowered = title.lower()
-    return any(interest in tag or tag in interest for interest in interests for tag in tags) or any(interest in lowered for interest in interests)
+    return any(interest_label(value).lower() in lowered for value in interests)
 
 
 @router.get("/reels", response_model=ReelFeedResponse)

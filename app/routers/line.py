@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import (
     APIRouter,
@@ -6,136 +6,240 @@ from fastapi import (
     HTTPException,
     Query,
 )
-from sqlalchemy import select
+from fastapi.responses import JSONResponse
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .. import quota, taxonomy
 from ..db import get_db
 from ..dependencies import current_user
 from ..models import (
     Lock,
     Move,
+    MoveStep,
     Opportunity,
     OpportunityEvent,
     OpportunityFeedback,
     OpportunityStatus,
     OpportunitySubmission,
+    OpportunityView,
+    Organisation,
     RunnerProfile,
     TrustReport,
     User,
 )
 from ..schemas import (
     FeedbackRequest,
+    LineResponse,
+    MoveOpportunityBrief,
     MoveRequest,
     MoveResponse,
+    MoveStepResponse,
     OpportunityEventCreate,
     OpportunityResponse,
     TrustReportCreate,
     TrustReportResponse,
 )
-from ..services import ranked_opportunities
-from .common import fit_reason, is_expired, opportunity_payload, record_line_event
+from ..services import fit_details, nationality_matches, profile_country
+from .common import (
+    load_organisations,
+    opportunity_payload,
+    record_line_event,
+    teaser_payload,
+)
 
 router = APIRouter()
 
+# The Line ranks in Python over at most this many SQL-filtered candidates, then paginates.
+CANDIDATE_CAP = 500
+QUOTA_DETAIL = "You have opened today's free opportunities. Upgrade to Twual Pro for unlimited access, or come back after midnight."
 
-@router.get("/line", response_model=list[OpportunityResponse])
+
+def _like(value: str) -> str:
+    escaped = value.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def visible_opportunities():
+    """Published, still open, and not from a suspended organisation."""
+    now = datetime.now(timezone.utc)
+    return (
+        select(Opportunity)
+        .outerjoin(Organisation, Organisation.id == Opportunity.organisation_id)
+        .where(
+            Opportunity.status == OpportunityStatus.PUBLISHED,
+            or_(Opportunity.deadline.is_(None), Opportunity.deadline > now),
+            or_(Opportunity.organisation_id.is_(None), func.coalesce(Organisation.status, "") != "suspended"),
+        )
+    )
+
+
+async def get_visible(db: AsyncSession, opportunity_id: str) -> Opportunity:
+    item = await db.scalar(visible_opportunities().where(Opportunity.id == opportunity_id))
+    if not item:
+        raise HTTPException(status_code=404, detail="Opportunity not found")
+    return item
+
+
+async def quota_denied(db: AsyncSession, user: User) -> JSONResponse:
+    status = await quota.quota_status(db, user)
+    return JSONResponse(status_code=402, content={"detail": QUOTA_DETAIL, "quota": status.as_dict()})
+
+
+async def admit_one(db: AsyncSession, user: User, opportunity_id: str, source: str = "detail") -> bool:
+    admitted = opportunity_id in await quota.admit(db, user, [opportunity_id], source)
+    await db.commit()
+    return admitted
+
+
+async def may_engage(db: AsyncSession, user: User, opportunity_id: str) -> bool:
+    """Lock/Move: allowed for anything the Runner was admitted to on any day, else it must be admitted now."""
+    seen = await db.scalar(select(OpportunityView.id).where(OpportunityView.user_id == user.id, OpportunityView.opportunity_id == opportunity_id).limit(1))
+    return bool(seen) or await admit_one(db, user, opportunity_id)
+
+
+@router.get("/taxonomy")
+async def get_taxonomy() -> dict:
+    """Canonical categories, interest tags, stages, education levels and locations. Public."""
+    return taxonomy.as_dict()
+
+
+@router.get("/line", response_model=LineResponse)
 async def line(
-    category: str | None = None,
-    location: str | None = None,
-    search: str | None = None,
+    category: str | None = Query(default=None, max_length=80),
+    location: str | None = Query(default=None, max_length=120),
+    search: str | None = Query(default=None, max_length=120),
     sort: str = Query(default="best_fit", pattern="^(best_fit|closing_soon|least_effort)$"),
     locked_only: bool = False,
     deadline_within_days: int | None = Query(default=None, ge=1, le=365),
-    effort: str | None = None,
-    offset: int = Query(default=0, ge=0, le=10000),
+    effort: str | None = Query(default=None, max_length=40),
+    offset: int = Query(default=0, ge=0, le=CANDIDATE_CAP),
     limit: int = Query(default=20, ge=1, le=50),
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
-) -> list[OpportunityResponse]:
+) -> LineResponse:
     profile = await db.scalar(select(RunnerProfile).where(RunnerProfile.user_id == user.id))
-    rows = await ranked_opportunities(db, profile)
-    locked_ids = set((await db.scalars(select(Lock.opportunity_id).where(Lock.user_id == user.id))).all())
-    hidden_ids = set(
-        (
-            await db.scalars(
-                select(OpportunityFeedback.opportunity_id).where(
-                    OpportunityFeedback.user_id == user.id,
-                    OpportunityFeedback.action.in_(("dismiss", "not_relevant")),
-                )
-            )
-        ).all()
+    query = visible_opportunities().where(
+        Opportunity.id.not_in(
+            select(OpportunityFeedback.opportunity_id).where(OpportunityFeedback.user_id == user.id, OpportunityFeedback.action.in_(("dismiss", "not_relevant")))
+        )
     )
-    needle = search.lower().strip() if search else None
-    now = datetime.now(timezone.utc)
+    if locked_only:
+        query = query.where(Opportunity.id.in_(select(Lock.opportunity_id).where(Lock.user_id == user.id)))
+    if category and category.lower() != "all":
+        slug = taxonomy.normalise_category(category)
+        names = taxonomy.category_names(slug) if slug else [category.strip().lower()]
+        query = query.where(func.lower(Opportunity.category).in_(names))
+    if location and location.strip():
+        query = query.where(Opportunity.location.ilike(_like(location), escape="\\"))
+    if search and search.strip():
+        pattern = _like(search)
+        query = query.where(or_(Opportunity.title.ilike(pattern, escape="\\"), Opportunity.summary.ilike(pattern, escape="\\"), Opportunity.category.ilike(pattern, escape="\\")))
+    if deadline_within_days:
+        query = query.where(Opportunity.deadline.is_not(None), Opportunity.deadline <= datetime.now(timezone.utc) + timedelta(days=deadline_within_days))
     if sort == "closing_soon":
-        rows = sorted(rows, key=lambda row: row[0].deadline or datetime.max.replace(tzinfo=timezone.utc))
+        query = query.order_by(Opportunity.deadline.is_(None), Opportunity.deadline.asc(), Opportunity.id)
+    else:
+        query = query.order_by(func.coalesce(Opportunity.published_at, Opportunity.created_at).desc(), Opportunity.id)
+    rows = list((await db.scalars(query.limit(CANDIDATE_CAP))).all())
+    if effort:
+        rows = [item for item in rows if str(((item.fit_metadata or {}).get("effort") or {}).get("label", "")).lower() == effort.lower()]
+
+    fits = {item.id: fit_details(profile, item) for item in rows}
+    if sort == "best_fit":
+        rows.sort(key=lambda item: fits[item.id].score, reverse=True)  # stable: recency breaks ties
     elif sort == "least_effort":
-        rows = sorted(rows, key=lambda row: int((row[0].fit_metadata or {}).get("effort", {}).get("minutes") or 9999))
-    filtered = [
-        (item, score)
-        for item, score in rows
-        if item.id not in hidden_ids
-        and (not locked_only or item.id in locked_ids)
-        and (not category or item.category.lower() == category.lower())
-        and (not location or location.lower() in item.location.lower())
-        and (not needle or needle in f"{item.title} {item.summary} {item.category}".lower())
-        and (not effort or str((item.fit_metadata or {}).get("effort", {}).get("label", "")).lower() == effort.lower())
-        and (not deadline_within_days or not item.deadline or ((item.deadline.replace(tzinfo=timezone.utc) if item.deadline.tzinfo is None else item.deadline) - now).total_seconds() <= deadline_within_days * 86400)
-    ][offset : offset + limit]
-    return [
-        opportunity_payload(item, score=score, reason=fit_reason(profile, item, score), is_locked=item.id in locked_ids)
-        for item, score in filtered
+        rows.sort(key=lambda item: int(((item.fit_metadata or {}).get("effort") or {}).get("minutes") or 9999))
+    page = rows[offset : offset + limit]
+    next_offset = offset + limit if len(rows) > offset + limit else None
+
+    page_ids = [item.id for item in page]
+    admitted = await quota.admit(db, user, page_ids, "line") if page_ids else set()
+    await db.commit()
+    organisations = await load_organisations(db, page)
+    locked_ids = set((await db.scalars(select(Lock.opportunity_id).where(Lock.user_id == user.id, Lock.opportunity_id.in_(page_ids)))).all()) if page_ids else set()
+    items = [
+        opportunity_payload(item, fit=fits[item.id], is_locked=item.id in locked_ids, organisation=organisations.get(item.organisation_id or ""))
+        if item.id in admitted
+        else teaser_payload(item, organisations.get(item.organisation_id or ""))
+        for item in page
     ]
+    status = await quota.quota_status(db, user)
+    return LineResponse(items=items, quota=status.as_dict(), next_offset=next_offset)
+
+
+@router.get("/line/quota")
+async def line_quota(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict:
+    return (await quota.quota_status(db, user)).as_dict()
 
 
 @router.get("/line/facets")
 async def line_facets(_: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict:
-    rows = (await db.scalars(select(Opportunity).where(Opportunity.status == OpportunityStatus.PUBLISHED))).all()
-    categories = sorted({item.category for item in rows})
-    locations = sorted({item.location for item in rows})
-    efforts = sorted({str((item.fit_metadata or {}).get("effort", {}).get("label")) for item in rows if (item.fit_metadata or {}).get("effort")})
-    return {"categories": categories, "locations": locations, "efforts": efforts, "total": len(rows)}
+    base = visible_opportunities().subquery()
+    categories = sorted({value for value in (await db.scalars(select(base.c.category).distinct().limit(200))).all() if value})
+    locations = sorted({value for value in (await db.scalars(select(base.c.location).distinct().limit(200))).all() if value})
+    total = await db.scalar(select(func.count()).select_from(base)) or 0
+    metadata = (await db.scalars(select(base.c.fit_metadata).limit(CANDIDATE_CAP))).all()
+    efforts = sorted({str((item or {}).get("effort", {}).get("label")) for item in metadata if (item or {}).get("effort")})
+    return {"categories": categories, "locations": locations, "efforts": efforts, "total": total}
 
 
-@router.get("/line/{opportunity_id}", response_model=OpportunityResponse)
-async def line_detail(opportunity_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> OpportunityResponse:
-    item = await db.get(Opportunity, opportunity_id)
-    if not item or item.status != OpportunityStatus.PUBLISHED or (item.deadline and is_expired(item.deadline)):
-        raise HTTPException(status_code=404, detail="Opportunity not found")
+@router.get("/line/{opportunity_id}", response_model=OpportunityResponse, responses={402: {"description": "Daily free quota reached"}})
+async def line_detail(opportunity_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    item = await get_visible(db, opportunity_id)
+    if not await admit_one(db, user, item.id):
+        return await quota_denied(db, user)
     profile = await db.scalar(select(RunnerProfile).where(RunnerProfile.user_id == user.id))
-    locked = await db.scalar(select(Lock).where(Lock.user_id == user.id, Lock.opportunity_id == item.id))
-    score = 0
-    if profile:
-        for ranked_item, ranked_score in await ranked_opportunities(db, profile):
-            if ranked_item.id == item.id:
-                score = ranked_score
-                break
-    return opportunity_payload(item, score=score, reason=fit_reason(profile, item, score), is_locked=bool(locked))
+    locked = await db.scalar(select(Lock.id).where(Lock.user_id == user.id, Lock.opportunity_id == item.id))
+    organisations = await load_organisations(db, [item])
+    return opportunity_payload(item, fit=fit_details(profile, item), is_locked=bool(locked), organisation=organisations.get(item.organisation_id or ""))
 
 
-@router.get("/line/{opportunity_id}/eligibility")
-async def line_eligibility(opportunity_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict:
-    item = await db.get(Opportunity, opportunity_id)
+def _requirement_met(key: str, requirement: object, profile: RunnerProfile | None) -> bool | None:
+    """True/False for requirements we can check against the profile, None for informational ones."""
+    if requirement in (None, "", [], {}) or not profile:
+        return None if requirement in (None, "", [], {}) else False
+    if key in {"nationality", "nationalities", "countries", "country", "eligible_countries", "citizenship"}:
+        return nationality_matches(requirement, profile)
+    if key == "nigeria_eligible":
+        return None if requirement is not False else profile_country(profile) != "nigeria"
+    if key == "location":
+        values = requirement if isinstance(requirement, list) else [requirement]
+        here = (profile.location or "").lower()
+        return bool(here) and any(str(value).lower() in here or here in str(value).lower() for value in values)
+    if key in {"career_stage", "education_level"}:
+        mine = profile.career_stage if key == "career_stage" else (profile.constraints or {}).get("education_level")
+        if not mine:
+            return False
+        values = requirement if isinstance(requirement, list) else [requirement]
+        return any(taxonomy.slugify(str(value)) == taxonomy.slugify(str(mine)) or str(mine).replace("-", " ") in str(value).lower() for value in values)
+    return None
+
+
+@router.get("/line/{opportunity_id}/eligibility", responses={402: {"description": "Daily free quota reached"}})
+async def line_eligibility(opportunity_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    item = await get_visible(db, opportunity_id)
+    if not await admit_one(db, user, item.id):
+        return await quota_denied(db, user)
     profile = await db.scalar(select(RunnerProfile).where(RunnerProfile.user_id == user.id))
-    if not item or item.status != OpportunityStatus.PUBLISHED:
-        raise HTTPException(status_code=404, detail="Opportunity not found")
     required = item.eligibility or {}
-    matched = []
-    missing = []
+    matched: list[str] = []
+    missing: list[str] = []
     for key, value in required.items():
-        profile_value = getattr(profile, key, None) if profile else None
-        if profile_value and (not value or str(value).lower() in str(profile_value).lower()):
+        result = _requirement_met(key, value, profile)
+        if result is True:
             matched.append(key)
-        else:
+        elif result is False:
             missing.append(key)
     return {"opportunity_id": opportunity_id, "matched": matched, "missing": missing, "requirements": required}
 
 
-@router.get("/line/{opportunity_id}/media")
-async def line_media(opportunity_id: str, _: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> list[dict]:
-    item = await db.get(Opportunity, opportunity_id)
-    if not item or item.status != OpportunityStatus.PUBLISHED:
-        raise HTTPException(status_code=404, detail="Opportunity not found")
+@router.get("/line/{opportunity_id}/media", responses={402: {"description": "Daily free quota reached"}})
+async def line_media(opportunity_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    item = await get_visible(db, opportunity_id)
+    if not await admit_one(db, user, item.id):
+        return await quota_denied(db, user)
     return (item.fit_metadata or {}).get("media") or []
 
 
@@ -149,38 +253,30 @@ async def line_share(opportunity_id: str, user: User = Depends(current_user), db
     return await record_line_event(opportunity_id, "share", user, db)
 
 
-@router.get("/opportunities", response_model=list[OpportunityResponse])
-async def opportunities(db: AsyncSession = Depends(get_db)) -> list[OpportunityResponse]:
-    result = await db.scalars(select(Opportunity).where(Opportunity.status == OpportunityStatus.PUBLISHED).order_by(Opportunity.created_at.desc()))
-    return [opportunity_payload(item) for item in result.all()]
-
-
-@router.get("/opportunities/{opportunity_id}", response_model=OpportunityResponse)
-async def opportunity(opportunity_id: str, db: AsyncSession = Depends(get_db)) -> OpportunityResponse:
-    item = await db.get(Opportunity, opportunity_id)
-    if not item or item.status != OpportunityStatus.PUBLISHED:
-        raise HTTPException(status_code=404, detail="Opportunity not found")
-    return opportunity_payload(item)
-
-
-@router.post("/opportunities/{opportunity_id}/lock", status_code=201)
-async def lock(opportunity_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict[str, str]:
-    item = await db.get(Opportunity, opportunity_id)
-    if not item or item.status != OpportunityStatus.PUBLISHED:
-        raise HTTPException(status_code=404, detail="Opportunity not found")
-    existing = await db.scalar(select(Lock).where(Lock.user_id == user.id, Lock.opportunity_id == item.id))
+@router.post("/opportunities/{opportunity_id}/lock", status_code=201, responses={402: {"description": "Daily free quota reached"}})
+async def lock(opportunity_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    item = await get_visible(db, opportunity_id)
+    if not await may_engage(db, user, item.id):
+        return await quota_denied(db, user)
+    existing = await db.scalar(select(Lock.id).where(Lock.user_id == user.id, Lock.opportunity_id == item.id))
     if not existing:
         db.add(Lock(user_id=user.id, opportunity_id=item.id))
-        await db.commit()
+        try:
+            await db.commit()
+        except IntegrityError:  # a concurrent request locked it first: same outcome
+            await db.rollback()
     return {"status": "locked", "opportunity_id": item.id}
 
 
 @router.get("/locker", response_model=list[OpportunityResponse])
 async def locker(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> list[OpportunityResponse]:
-    result = await db.execute(
-        select(Opportunity).join(Lock, Lock.opportunity_id == Opportunity.id).where(Lock.user_id == user.id).order_by(Lock.created_at.desc())
+    result = await db.scalars(
+        select(Opportunity).join(Lock, Lock.opportunity_id == Opportunity.id).where(Lock.user_id == user.id).order_by(Lock.created_at.desc()).limit(500)
     )
-    return [opportunity_payload(item, is_locked=True) for item in result.scalars().all()]
+    items = list(result.all())
+    profile = await db.scalar(select(RunnerProfile).where(RunnerProfile.user_id == user.id))
+    organisations = await load_organisations(db, items)
+    return [opportunity_payload(item, fit=fit_details(profile, item), is_locked=True, organisation=organisations.get(item.organisation_id or "")) for item in items]
 
 
 @router.delete("/opportunities/{opportunity_id}/lock", status_code=204)
@@ -191,26 +287,52 @@ async def unlock(opportunity_id: str, user: User = Depends(current_user), db: As
         await db.commit()
 
 
-@router.post("/opportunities/{opportunity_id}/move", response_model=MoveResponse)
-async def move(opportunity_id: str, payload: MoveRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> MoveResponse:
-    item = await db.get(Opportunity, opportunity_id)
-    if not item or item.status != OpportunityStatus.PUBLISHED:
-        raise HTTPException(status_code=404, detail="Opportunity not found")
-    existing = await db.scalar(select(Move).where(Move.user_id == user.id, Move.opportunity_id == opportunity_id))
-    if existing:
-        existing.status, existing.notes = payload.status, payload.notes
-    else:
-        existing = Move(user_id=user.id, opportunity_id=opportunity_id, status=payload.status, notes=payload.notes)
-        db.add(existing)
-    await db.commit()
+def _move_response(move: Move, opportunity: Opportunity | None = None) -> MoveResponse:
+    brief = MoveOpportunityBrief(id=opportunity.id, title=opportunity.title, category=opportunity.category, deadline=opportunity.deadline, share_code=opportunity.share_code) if opportunity else None
+    return MoveResponse(id=move.id, opportunity_id=move.opportunity_id, status=move.status, notes=move.notes, updated_at=move.updated_at, opportunity=brief)
+
+
+@router.post("/opportunities/{opportunity_id}/move", response_model=MoveResponse, responses={402: {"description": "Daily free quota reached"}})
+async def move(opportunity_id: str, payload: MoveRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)):
+    item = await get_visible(db, opportunity_id)
+    if not await may_engage(db, user, item.id):
+        return await quota_denied(db, user)
+    for attempt in range(2):
+        existing = await db.scalar(select(Move).where(Move.user_id == user.id, Move.opportunity_id == item.id))
+        changed = existing is None or existing.status != payload.status
+        if existing:
+            existing.status, existing.notes = payload.status, payload.notes
+        else:
+            existing = Move(user_id=user.id, opportunity_id=item.id, status=payload.status, notes=payload.notes)
+            db.add(existing)
+        try:
+            await db.flush()
+            if changed:
+                db.add(MoveStep(move_id=existing.id, user_id=user.id, opportunity_id=item.id, status=payload.status, notes=payload.notes, created_at=datetime.now(timezone.utc)))
+            await db.commit()
+            break
+        except IntegrityError:  # a concurrent request created the Move first: retry as an update
+            await db.rollback()
+            if attempt:
+                raise
     await db.refresh(existing)
-    return MoveResponse(id=existing.id, opportunity_id=existing.opportunity_id, status=existing.status, notes=existing.notes)
+    return _move_response(existing, item)
 
 
 @router.get("/trail", response_model=list[MoveResponse])
 async def trail(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> list[MoveResponse]:
-    result = await db.scalars(select(Move).where(Move.user_id == user.id).order_by(Move.updated_at.desc()))
-    return [MoveResponse(id=item.id, opportunity_id=item.opportunity_id, status=item.status, notes=item.notes) for item in result.all()]
+    rows = (await db.execute(
+        select(Move, Opportunity).join(Opportunity, Opportunity.id == Move.opportunity_id).where(Move.user_id == user.id).order_by(Move.updated_at.desc()).limit(500)
+    )).all()
+    return [_move_response(move_item, opportunity) for move_item, opportunity in rows]
+
+
+@router.get("/trail/{opportunity_id}/history", response_model=list[MoveStepResponse])
+async def trail_history(opportunity_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> list[MoveStepResponse]:
+    steps = await db.scalars(
+        select(MoveStep).where(MoveStep.user_id == user.id, MoveStep.opportunity_id == opportunity_id).order_by(MoveStep.created_at.asc(), MoveStep.id).limit(200)
+    )
+    return [MoveStepResponse(id=step.id, status=step.status, notes=step.notes, created_at=step.created_at) for step in steps.all()]
 
 
 @router.post("/opportunities/{opportunity_id}/feedback", status_code=201)

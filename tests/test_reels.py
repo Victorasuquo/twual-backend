@@ -251,7 +251,7 @@ def test_suspended_org_reels_hidden_and_cannot_post() -> None:
 def test_feed_pagination_anonymous_and_ranking_signed_in() -> None:
     with TestClient(app) as client:
         admin_token, _ = make_admin(client)
-        tag = f"tag{uuid4().hex[:6]}"
+        tag = "gender-equality"  # profile interests must be taxonomy slugs
         ids = []
         base = datetime.now(timezone.utc) + timedelta(days=365)  # newest reels in the shared test DB
         for index in range(5):
