@@ -368,3 +368,140 @@ class TwualOpenSeatCreate(BaseModel):
 
 class TwualOpenAllocateRequest(BaseModel):
     user_id: str
+
+
+# --- Reels, watch tracking, sharing, site metrics (workstream D) ---
+
+REEL_TAG_PATTERN = r"^[\w][\w \-&/+.']{0,39}$"
+
+
+class ReelSubmit(BaseModel):
+    url: str = Field(min_length=8, max_length=800)
+    title: str | None = Field(default=None, min_length=2, max_length=240)
+    caption: str | None = Field(default=None, max_length=2200)
+    orientation: str | None = Field(default=None, pattern="^(portrait|landscape)$")
+    opportunity_id: str | None = Field(default=None, max_length=36)
+    tags: list[str] = Field(default_factory=list, max_length=12)
+
+
+class AdminReelSubmit(ReelSubmit):
+    organisation_id: str | None = Field(default=None, max_length=36)
+
+
+class ReelUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=2, max_length=240)
+    caption: str | None = Field(default=None, max_length=2200)
+    orientation: str | None = Field(default=None, pattern="^(portrait|landscape)$")
+    opportunity_id: str | None = Field(default=None, max_length=36)
+    tags: list[str] | None = Field(default=None, max_length=12)
+
+
+class ReelRejectRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=1000)
+
+
+class ReelOrganisation(BaseModel):
+    id: str
+    name: str
+    slug: str | None = None
+    logo_url: str | None = None
+    verified: bool
+
+
+class ReelOpportunity(BaseModel):
+    id: str
+    title: str
+    share_code: str
+    deadline: datetime | None = None
+    category: str
+
+
+class ReelStats(BaseModel):
+    views: int = 0
+    watchers_now: int = 0
+
+
+class ReelResponse(BaseModel):
+    id: str
+    share_code: str
+    provider: str
+    provider_video_id: str
+    embed_url: str | None = None
+    source_url: str
+    thumbnail_url: str | None = None
+    orientation: str
+    title: str
+    caption: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    organisation: ReelOrganisation | None = None
+    opportunity: ReelOpportunity | None = None
+    stats: ReelStats = Field(default_factory=ReelStats)
+
+
+class ManagedReelResponse(ReelResponse):
+    status: str
+    published_at: datetime | None = None
+    created_at: datetime | None = None
+    review_note: str | None = None
+
+
+class ReelFeedResponse(BaseModel):
+    items: list[ReelResponse]
+    next_cursor: str | None = None
+
+
+class WatchStartRequest(BaseModel):
+    orientation: str = Field(default="portrait", pattern="^(portrait|landscape)$")
+    device: str | None = Field(default=None, max_length=120)
+
+
+class WatchHeartbeatRequest(BaseModel):
+    position: float = Field(ge=0, le=86_400)
+    duration: float = Field(ge=0, le=86_400)
+    playing: bool
+    orientation: str | None = Field(default=None, pattern="^(portrait|landscape)$")
+
+
+class WatchEndRequest(BaseModel):
+    position: float | None = Field(default=None, ge=0, le=86_400)
+    duration: float | None = Field(default=None, ge=0, le=86_400)
+    playing: bool = False
+    # sendBeacon cannot set headers, so identity may travel in the body.
+    anon_id: str | None = Field(default=None, max_length=64)
+    access_token: str | None = Field(default=None, max_length=4096)
+
+
+class ShareCreate(BaseModel):
+    target_type: str = Field(pattern="^(opportunity|reel)$")
+    target_id: str = Field(min_length=1, max_length=36)
+    channel: str | None = Field(default=None, pattern="^[a-z_]{1,40}$")
+
+
+class ShareLinkResponse(BaseModel):
+    code: str
+    url: str
+    target_url: str
+    target_type: str
+    share_code: str
+
+
+class ShareResolveResponse(BaseModel):
+    target_type: str
+    share_code: str
+    target_url: str
+
+
+class OgResponse(BaseModel):
+    title: str
+    description: str
+    image: str
+    url: str
+    target_type: str
+    share_code: str
+    target_url: str
+
+
+class SiteMetricsResponse(BaseModel):
+    lines: list[str]
+    fetched_at: datetime | None = None
+    source: str
