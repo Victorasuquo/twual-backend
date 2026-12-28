@@ -1,0 +1,35 @@
+import pytest
+
+from app.config import Settings, validate_production_config
+from app.storage import validate_storage_key
+
+
+def production_settings(**overrides) -> Settings:
+    values = {
+        "app_env": "production",
+        "database_url": "postgresql://user:pass@db.example.com/twual",
+        "mongodb_url": "mongodb+srv://user:pass@cluster.example.com/twual",
+        "redis_url": "rediss://redis.example.com:6380/0",
+        "jwt_secret": "a" * 48,
+        "storage_bucket": "twual-private",
+        "storage_access_key": "access",
+        "storage_secret_key": "secret",
+        "resend_api_key": "re_test",
+        "paystack_secret_key": "sk_test",
+        "clamav_host": "clamav.example.com",
+    }
+    values.update(overrides)
+    return Settings(**values)
+
+
+def test_production_config_requires_remote_services() -> None:
+    validate_production_config(production_settings())
+
+    with pytest.raises(RuntimeError, match="MONGODB_URL"):
+        validate_production_config(production_settings(mongodb_url=""))
+
+
+def test_storage_keys_reject_traversal() -> None:
+    assert validate_storage_key("users/runner/resume.pdf") == "users/runner/resume.pdf"
+    with pytest.raises(ValueError):
+        validate_storage_key("../resume.pdf")

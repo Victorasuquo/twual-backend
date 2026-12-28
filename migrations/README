@@ -1,0 +1,4 @@
+Alembic migrations for the authoritative Twual PostgreSQL database.
+
+Run `alembic upgrade head` during a controlled release step. Never run
+`Base.metadata.create_all` against production.
