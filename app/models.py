@@ -1,11 +1,15 @@
-from datetime import datetime
+import secrets
+import string
+from datetime import date, datetime
 from enum import StrEnum
 from uuid import uuid4
 
 from sqlalchemy import (
     JSON,
     Boolean,
+    Date,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     String,
@@ -13,6 +17,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
+from sqlalchemy import false as sa_false
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -23,6 +28,14 @@ JSON_STORE = JSON().with_variant(JSONB, "postgresql")
 
 def new_id() -> str:
     return str(uuid4())
+
+
+SHARE_ALPHABET = string.ascii_letters + string.digits
+
+
+def new_share_code() -> str:
+    """8-character base62 code used in public share URLs (/o/{code}, /r/{code}, /s/{code})."""
+    return "".join(secrets.choice(SHARE_ALPHABET) for _ in range(8))
 
 
 class OpportunityStatus(StrEnum):
@@ -42,6 +55,13 @@ class User(Base):
     password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     role: Mapped[str] = mapped_column(String(40), default="runner")
     email_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Bumped on password change, reset or deletion; tokens carrying an older value are rejected.
+    token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    google_sub: Mapped[str | None] = mapped_column(String(255), unique=True, nullable=True)
+    avatar_url: Mapped[str | None] = mapped_column(String(800), nullable=True)
+    terms_accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    privacy_accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     profile: Mapped["RunnerProfile | None"] = relationship(back_populates="user", uselist=False)
 
@@ -68,6 +88,18 @@ class Organisation(Base):
     website: Mapped[str | None] = mapped_column(String(500))
     verification_tier: Mapped[str] = mapped_column(String(40), default="listed")
     verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    slug: Mapped[str | None] = mapped_column(String(120), unique=True, nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    country: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    contact_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    socials: Mapped[dict] = mapped_column(JSON_STORE, default=dict)
+    logo_key: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    banner_key: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # pending: awaiting review; active: live; suspended: everything unpublished (kill switch).
+    status: Mapped[str] = mapped_column(String(40), default="pending", server_default="pending")
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    verified_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class Opportunity(Base):
@@ -86,11 +118,15 @@ class Opportunity(Base):
     status: Mapped[str] = mapped_column(String(40), default=OpportunityStatus.DRAFT)
     verification_label: Mapped[str] = mapped_column(String(80), default="Reviewed Source")
     fit_metadata: Mapped[dict] = mapped_column(JSON_STORE, default=dict)
+    share_code: Mapped[str] = mapped_column(String(16), unique=True, index=True, default=new_share_code)
+    sponsored: Mapped[bool] = mapped_column(Boolean, default=False, server_default=sa_false())
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class Lock(Base):
     __tablename__ = "locks"
+    __table_args__ = (UniqueConstraint("user_id", "opportunity_id", name="uq_lock_user_opportunity"),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
     opportunity_id: Mapped[str] = mapped_column(ForeignKey("opportunities.id"), index=True)
@@ -132,7 +168,10 @@ class Resume(Base):
 
 
 class Move(Base):
+    """The Runner's current status for one opportunity. MoveStep keeps the Trail history."""
+
     __tablename__ = "moves"
+    __table_args__ = (UniqueConstraint("user_id", "opportunity_id", name="uq_move_user_opportunity"),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
     opportunity_id: Mapped[str] = mapped_column(ForeignKey("opportunities.id"), index=True)
@@ -446,4 +485,131 @@ class TwualOpenSeat(Base):
     total_seats: Mapped[int] = mapped_column(Integer)
     allocated_seats: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[str] = mapped_column(String(40), default="active")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class MoveStep(Base):
+    """One entry in a Runner's Trail: every status change on a Move."""
+
+    __tablename__ = "move_steps"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    move_id: Mapped[str] = mapped_column(ForeignKey("moves.id"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    opportunity_id: Mapped[str] = mapped_column(ForeignKey("opportunities.id"), index=True)
+    status: Mapped[str] = mapped_column(String(40))
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class OpportunityView(Base):
+    """Daily view ledger: drives the free quota and 'who has seen this opportunity'."""
+
+    __tablename__ = "opportunity_views"
+    __table_args__ = (UniqueConstraint("user_id", "opportunity_id", "view_date", name="uq_view_user_opp_day"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    opportunity_id: Mapped[str] = mapped_column(ForeignKey("opportunities.id"), index=True)
+    view_date: Mapped[date] = mapped_column(Date, index=True)  # Africa/Lagos calendar day
+    source: Mapped[str] = mapped_column(String(20), default="line")  # line|detail|share|reel
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Reel(Base):
+    __tablename__ = "reels"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    organisation_id: Mapped[str | None] = mapped_column(ForeignKey("organisations.id"), nullable=True, index=True)
+    opportunity_id: Mapped[str | None] = mapped_column(ForeignKey("opportunities.id"), nullable=True, index=True)
+    provider: Mapped[str] = mapped_column(String(20))  # youtube|instagram
+    provider_video_id: Mapped[str] = mapped_column(String(64))
+    source_url: Mapped[str] = mapped_column(String(800))
+    thumbnail_url: Mapped[str | None] = mapped_column(String(800), nullable=True)
+    orientation: Mapped[str] = mapped_column(String(20), default="portrait")  # portrait|landscape
+    title: Mapped[str] = mapped_column(String(240))
+    caption: Mapped[str | None] = mapped_column(Text, nullable=True)
+    tags: Mapped[list] = mapped_column(JSON_STORE, default=list)
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending|published|rejected
+    share_code: Mapped[str] = mapped_column(String(16), unique=True, index=True, default=new_share_code)
+    created_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class WatchSession(Base):
+    """One viewing of a reel. 'Currently watching' = last_heartbeat_at within 30 seconds."""
+
+    __tablename__ = "watch_sessions"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    reel_id: Mapped[str] = mapped_column(ForeignKey("reels.id"), index=True)
+    user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    anon_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    last_heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    seconds_watched: Mapped[float] = mapped_column(Float, default=0.0)
+    max_position: Mapped[float] = mapped_column(Float, default=0.0)
+    duration: Mapped[float | None] = mapped_column(Float, nullable=True)
+    completed: Mapped[bool] = mapped_column(Boolean, default=False)
+    orientation: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    device: Mapped[str | None] = mapped_column(String(120), nullable=True)
+
+
+class ShareLink(Base):
+    __tablename__ = "share_links"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    code: Mapped[str] = mapped_column(String(16), unique=True, index=True, default=new_share_code)
+    target_type: Mapped[str] = mapped_column(String(20))  # opportunity|reel
+    target_id: Mapped[str] = mapped_column(String(36), index=True)
+    sharer_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    channel: Mapped[str | None] = mapped_column(String(40), nullable=True)  # copy|whatsapp|native|...
+    open_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Collection(Base):
+    """A curated bucket of opportunities, or the weekly top picks."""
+
+    __tablename__ = "collections"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    slug: Mapped[str] = mapped_column(String(120), unique=True, index=True)
+    title: Mapped[str] = mapped_column(String(180))
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    kind: Mapped[str] = mapped_column(String(20), default="bucket", index=True)  # bucket|weekly_top
+    published: Mapped[bool] = mapped_column(Boolean, default=False)
+    starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class CollectionItem(Base):
+    __tablename__ = "collection_items"
+    __table_args__ = (UniqueConstraint("collection_id", "opportunity_id", name="uq_collection_opportunity"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    collection_id: Mapped[str] = mapped_column(ForeignKey("collections.id"), index=True)
+    opportunity_id: Mapped[str] = mapped_column(ForeignKey("opportunities.id"), index=True)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class SiteMetricLine(Base):
+    """Last successfully loaded landing-page slider lines (Google Sheet, Website Metrics B23:B)."""
+
+    __tablename__ = "site_metric_lines"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    position: Mapped[int] = mapped_column(Integer, index=True)
+    text: Mapped[str] = mapped_column(String(400))
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class OAuthState(Base):
+    """Server-side state for the Google sign-in redirect flow, and the one-time exchange code."""
+
+    __tablename__ = "oauth_states"
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    state_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    nonce: Mapped[str] = mapped_column(String(128))
+    redirect_to: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    exchange_code_hash: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
+    user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
