@@ -71,6 +71,7 @@ async def me(user: User = Depends(current_user), db: AsyncSession = Depends(get_
         "email_verified": bool(user.email_verified),
         "avatar_url": user.avatar_url,
         "has_password": bool(user.password_hash),
+        "google_linked": bool(user.google_sub),
         "profile": profile_payload(profile),
     }
 

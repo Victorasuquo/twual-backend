@@ -182,7 +182,8 @@ def fit_details(profile: RunnerProfile | None, opportunity: Opportunity) -> FitR
         location_points, label = 14, "open to Nigerians"
     if location_points:
         score += location_points
-        matched.append(label)
+        if label != "nationality eligibility":  # already listed as "nationality"
+            matched.append(label)
 
     level_text = " ".join(_text(eligibility.get(key)) for key in LEVEL_KEYS).lower()
     level_text = f"{level_text} {_text((opportunity.fit_metadata or {}).get('level'))}".lower().strip()
@@ -211,7 +212,7 @@ def _reason(score: int, matched: list[str], missing: list[str]) -> str:
     if score == 0 and not matched:
         return "Complete your profile to improve this match."
     if matched:
-        reason = f"Matches {', '.join(matched[:3])}"
+        reason = f"Good fit: {', '.join(matched[:3])}"
         if missing:
             reason += f"; check the {missing[0]} requirement"
         return reason + "."
