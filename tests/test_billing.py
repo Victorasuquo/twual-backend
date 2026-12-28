@@ -2,11 +2,17 @@ import hashlib
 import hmac
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import get_settings
 from app.main import app
 from app.providers import verify_paystack_signature
+
+
+@pytest.fixture(autouse=True)
+def no_rate_limit(monkeypatch):
+    monkeypatch.setattr(get_settings(), "rate_limit_enabled", False)
 
 
 def test_paystack_signature_is_verified() -> None:
@@ -25,12 +31,16 @@ def test_paystack_signature_is_verified() -> None:
 def test_runner_can_read_billing_summary_without_provider_credentials() -> None:
     email = f"billing-{uuid4()}@example.com"
     with TestClient(app) as client:
-        registration = client.post("/api/v1/auth/register", json={"email": email, "full_name": "Billing Runner", "password": "password123"})
+        registration = client.post("/api/v1/auth/register", json={"email": email, "full_name": "Billing Runner", "password": "password123", "accept_terms": True})
         assert registration.status_code == 201
         token = registration.json()["access_token"]
         plans = client.get("/api/v1/billing/plans")
         assert plans.status_code == 200
-        assert {plan["code"] for plan in plans.json()} == {"twual_free", "twual_plus"}
+        by_code = {plan["code"]: plan for plan in plans.json()}
+        assert set(by_code) == {"twual_free", "twual_pro"}
+        assert by_code["twual_pro"]["display_name"] == "Twual Pro"
+        assert by_code["twual_pro"]["price_minor"] == 99900
+        assert by_code["twual_pro"]["features"][0] == "Unlimited opportunities every day"
         summary = client.get("/api/v1/billing/summary", headers={"Authorization": f"Bearer {token}"})
         assert summary.status_code == 200
         assert summary.json()["current_plan"]["code"] == "twual_free"

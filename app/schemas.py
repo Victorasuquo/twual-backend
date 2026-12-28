@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, EmailStr, Field
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 
 class RegisterRequest(BaseModel):
@@ -123,8 +123,10 @@ class OpportunityResponse(OpportunityCreate):
 
 class OrganisationCreate(BaseModel):
     name: str = Field(min_length=2, max_length=180)
-    organisation_type: str
+    organisation_type: str = Field(min_length=2, max_length=80)
     website: AnyHttpUrl | None = None
+    description: str | None = Field(default=None, max_length=2000)
+    country: str | None = Field(default=None, max_length=120)
 
 
 class IngestionSourceCreate(BaseModel):
@@ -262,7 +264,8 @@ class BillingPlanResponse(BaseModel):
 
 
 class BillingCheckoutRequest(BaseModel):
-    plan_code: str = Field(default="twual_plus", pattern="^twual_plus$")
+    # twual_plus is the legacy code and is treated as twual_pro.
+    plan_code: str = Field(default="twual_pro", pattern="^twual_(pro|plus)$")
 
 
 class BillingCheckoutResponse(BaseModel):
@@ -336,3 +339,80 @@ class TwualOpenSeatCreate(BaseModel):
 
 class TwualOpenAllocateRequest(BaseModel):
     user_id: str
+
+
+SOCIAL_KEYS = ("website", "linkedin", "x", "instagram", "facebook", "youtube")
+SLUG_PATTERN = r"^[a-z0-9](?:[a-z0-9-]{1,58}[a-z0-9])$"
+
+
+class OrganisationUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str | None = Field(default=None, min_length=2, max_length=180)
+    organisation_type: str | None = Field(default=None, min_length=2, max_length=80)
+    description: str | None = Field(default=None, max_length=2000)
+    website: AnyHttpUrl | None = None
+    country: str | None = Field(default=None, max_length=120)
+    contact_email: EmailStr | None = None
+    socials: dict[str, AnyHttpUrl] | None = None
+    slug: str | None = Field(default=None, pattern=SLUG_PATTERN)
+
+    @field_validator("socials")
+    @classmethod
+    def whitelisted_socials(cls, value: dict | None) -> dict | None:
+        if value is None:
+            return value
+        unknown = sorted(set(value) - set(SOCIAL_KEYS))
+        if unknown:
+            raise ValueError(f"Unsupported social links: {', '.join(unknown)}")
+        for url in value.values():
+            if len(str(url)) > 500:
+                raise ValueError("Social links must be 500 characters or fewer")
+        return value
+
+
+class MemberRoleUpdate(BaseModel):
+    role: str = Field(pattern="^(owner|admin|editor|analyst)$")
+
+
+class ReasonRequest(BaseModel):
+    reason: str = Field(min_length=3, max_length=2000)
+
+
+class OptionalReasonRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=2000)
+
+
+class SponsoredUpdate(BaseModel):
+    sponsored: bool
+
+
+class AdminOrganisationCreate(OrganisationCreate):
+    owner_email: EmailStr
+    contact_email: EmailStr | None = None
+    verify: bool = False
+
+
+class CollectionCreate(BaseModel):
+    title: str = Field(min_length=2, max_length=180)
+    slug: str | None = Field(default=None, pattern=SLUG_PATTERN)
+    description: str | None = Field(default=None, max_length=2000)
+    kind: str = Field(default="bucket", pattern="^(bucket|weekly_top)$")
+    published: bool = False
+    starts_at: datetime | None = None
+    ends_at: datetime | None = None
+    opportunity_ids: list[str] = Field(default_factory=list, max_length=200)
+
+
+class CollectionUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str | None = Field(default=None, min_length=2, max_length=180)
+    slug: str | None = Field(default=None, pattern=SLUG_PATTERN)
+    description: str | None = Field(default=None, max_length=2000)
+    kind: str | None = Field(default=None, pattern="^(bucket|weekly_top)$")
+    published: bool | None = None
+    starts_at: datetime | None = None
+    ends_at: datetime | None = None
+
+
+class CollectionItemsUpdate(BaseModel):
+    opportunity_ids: list[str] = Field(max_length=200)

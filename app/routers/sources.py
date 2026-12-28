@@ -1,6 +1,6 @@
 import hashlib
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import (
@@ -8,17 +8,18 @@ from fastapi import (
     Depends,
     File,
     HTTPException,
+    Query,
+    Response,
     UploadFile,
 )
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..config import get_settings
 from ..db import get_db
 from ..dependencies import current_user
+from ..images import ImageRejected, process_image
 from ..malware import scan_upload
 from ..models import (
-    EmailDelivery,
     Opportunity,
     OpportunityEvent,
     OpportunityMedia,
@@ -31,41 +32,101 @@ from ..models import (
     OrganisationVerification,
     User,
 )
-from ..providers import send_resend_email
+from ..orgs import (
+    VERIFIED_LABEL,
+    create_invitation,
+    invitation_payload,
+    is_publishable,
+    members_payload,
+    org_payload,
+    slug_available,
+    token_matches,
+    unique_slug,
+)
 from ..schemas import (
     ActionTokenRequest,
+    MemberRoleUpdate,
     OpportunityCreate,
     OpportunityResponse,
     OrganisationCreate,
     OrganisationEvidenceCreate,
     OrganisationInviteCreate,
+    OrganisationUpdate,
     SourceOpportunityUpdate,
 )
-from ..storage import store_private_object
+from ..storage import (
+    read_public_object,
+    store_private_object,
+    store_public_object,
+    validate_storage_key,
+)
 from .common import (
     FREE_EMAIL_DOMAINS,
     is_expired,
     opportunity_payload,
-    organisation_member,
 )
 
 router = APIRouter()
 
+MAX_OWNED_ORGANISATIONS = 5
+MANAGER_ROLES = {"owner", "admin"}
+EDITOR_ROLES = {"owner", "admin", "editor"}
+PUBLIC_MEDIA_PREFIXES = ("orgs/",)
+PUBLIC_MEDIA_TYPES = {"webp": "image/webp", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg"}
+
+
+async def org_access(db: AsyncSession, org_id: str, user: User, roles: set[str] | None = None) -> tuple[Organisation, str]:
+    """Return (organisation, role). Platform admins act as owners of every organisation."""
+    org = await db.get(Organisation, org_id)
+    if not org:
+        raise HTTPException(status_code=404, detail="Organisation not found")
+    membership = await db.scalar(select(OrganisationMembership).where(OrganisationMembership.organisation_id == org_id, OrganisationMembership.user_id == user.id, OrganisationMembership.active.is_(True)))
+    role = membership.role if membership else ("owner" if user.role == "admin" else None)
+    if user.role == "admin" and role != "owner":
+        role = "owner"
+    if not role or (roles and role not in roles):
+        raise HTTPException(status_code=403, detail="Organisation access required")
+    return org, role
+
+
+def require_postable(org: Organisation) -> None:
+    if org.status == "suspended":
+        raise HTTPException(status_code=403, detail="This organisation is suspended")
+    if org.status == "rejected":
+        raise HTTPException(status_code=403, detail="This organisation was not approved. Contact Twual support.")
+
+
+async def active_owner_count(db: AsyncSession, org_id: str) -> int:
+    return int(await db.scalar(select(func.count(OrganisationMembership.id)).where(OrganisationMembership.organisation_id == org_id, OrganisationMembership.role == "owner", OrganisationMembership.active.is_(True))) or 0)
+
 
 @router.post("/sources/onboarding", status_code=201)
 async def create_source(payload: OrganisationCreate, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict:
+    if not user.email_verified:
+        raise HTTPException(status_code=403, detail="Verify your email address before creating an organisation")
     domain = user.email.rsplit("@", 1)[-1].lower()
-    if domain in FREE_EMAIL_DOMAINS:
+    if domain in FREE_EMAIL_DOMAINS and user.role != "admin":
         raise HTTPException(status_code=422, detail="Use an organisation or institutional email address")
-    source = Organisation(name=payload.name, organisation_type=payload.organisation_type, website=str(payload.website) if payload.website else None)
+    if user.role != "admin":
+        owned = int(await db.scalar(select(func.count(OrganisationMembership.id)).where(OrganisationMembership.user_id == user.id, OrganisationMembership.role == "owner", OrganisationMembership.active.is_(True))) or 0)
+        if owned >= MAX_OWNED_ORGANISATIONS:
+            raise HTTPException(status_code=409, detail="You already own the maximum number of organisations")
+    source = Organisation(
+        name=payload.name.strip(), organisation_type=payload.organisation_type.strip(),
+        website=str(payload.website) if payload.website else None, description=payload.description,
+        country=payload.country, contact_email=user.email.lower(), slug=await unique_slug(db, payload.name),
+        status="pending", verification_tier="listed", verified=False, socials={},
+    )
     db.add(source)
     await db.flush()
     db.add(OrganisationMembership(organisation_id=source.id, user_id=user.id, role="owner"))
-    verification = OrganisationVerification(organisation_id=source.id, requested_tier="listed")
+    verification = OrganisationVerification(organisation_id=source.id, requested_tier="verified")
     db.add(verification)
-    user.role = "source"
+    if user.role == "runner":
+        user.role = "source"  # never demote an admin (or any other elevated role)
     await db.commit()
-    return {"id": source.id, "verification_case_id": verification.id, "status": "pending_review", "verification_tier": source.verification_tier}
+    await db.refresh(source)
+    return {**org_payload(source, "owner"), "verification_case_id": verification.id}
 
 
 @router.get("/sources/mine")
@@ -76,84 +137,238 @@ async def my_sources(user: User = Depends(current_user), db: AsyncSession = Depe
         .where(OrganisationMembership.user_id == user.id, OrganisationMembership.active.is_(True))
         .order_by(OrganisationMembership.created_at.asc())
     )
-    return [{"id": source.id, "name": source.name, "organisation_type": source.organisation_type, "website": source.website, "role": membership.role, "verified": source.verified, "verification_tier": source.verification_tier} for membership, source in rows.all()]
+    return [org_payload(source, membership.role) for membership, source in rows.all()]
+
+
+@router.get("/public/media/{key:path}")
+async def public_media(key: str) -> Response:
+    """Local/proxy fallback for public-bucket objects (logos, banners). Never serves private files."""
+    try:
+        key = validate_storage_key(key)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Not found") from exc
+    extension = key.rsplit(".", 1)[-1].lower() if "." in key else ""
+    if not key.startswith(PUBLIC_MEDIA_PREFIXES) or extension not in PUBLIC_MEDIA_TYPES:
+        raise HTTPException(status_code=404, detail="Not found")
+    content = await read_public_object(key)
+    if content is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    return Response(content=content, media_type=PUBLIC_MEDIA_TYPES[extension], headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+
+@router.get("/sources/invitations/{invitation_id}")
+async def preview_source_invitation(invitation_id: str, token: str = Query(min_length=10, max_length=200), db: AsyncSession = Depends(get_db)) -> dict:
+    """What the accept page shows before sign-in. Requires the emailed token."""
+    invitation = await db.get(OrganisationInvitation, invitation_id)
+    if not invitation or not token_matches(token, invitation.token_hash):
+        raise HTTPException(status_code=404, detail="Invitation not found")
+    org = await db.get(Organisation, invitation.organisation_id)
+    status = "expired" if invitation.status == "pending" and is_expired(invitation.expires_at) else invitation.status
+    return {"id": invitation.id, "email": invitation.email, "role": invitation.role, "status": status, "expires_at": invitation.expires_at, "organisation": {"id": org.id, "name": org.name, "slug": org.slug, "logo_url": org_payload(org)["logo_url"], "verified": org.verified} if org else None}
+
+
+@router.post("/sources/invitations/{invitation_id}/accept")
+async def accept_source_invitation(invitation_id: str, payload: ActionTokenRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict:
+    invitation = await db.get(OrganisationInvitation, invitation_id)
+    if not invitation or invitation.status != "pending" or invitation.email.lower() != user.email.lower() or not token_matches(payload.token, invitation.token_hash) or is_expired(invitation.expires_at):
+        raise HTTPException(status_code=400, detail="Invalid or expired organisation invitation")
+    org = await db.get(Organisation, invitation.organisation_id)
+    if not org:
+        raise HTTPException(status_code=404, detail="Organisation not found")
+    existing = await db.scalar(select(OrganisationMembership).where(OrganisationMembership.organisation_id == invitation.organisation_id, OrganisationMembership.user_id == user.id))
+    if not existing:
+        db.add(OrganisationMembership(organisation_id=invitation.organisation_id, user_id=user.id, role=invitation.role))
+    elif not existing.active or existing.role != "owner":
+        existing.active = True
+        existing.role = invitation.role
+    invitation.status = "accepted"
+    if user.role == "runner":
+        user.role = "source"
+    # The token was delivered to this address, which proves the user controls it.
+    user.email_verified = True
+    await db.commit()
+    await db.refresh(org)
+    return {"status": "accepted", "organisation_id": org.id, "role": invitation.role, "organisation": org_payload(org, invitation.role)}
 
 
 @router.get("/sources/{source_id}")
 async def source_detail(source_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict:
-    await organisation_member(source_id, user.id, db)
-    source = await db.get(Organisation, source_id)
-    if not source:
-        raise HTTPException(status_code=404, detail="Organisation not found")
+    source, role = await org_access(db, source_id, user)
     verification = await db.scalar(select(OrganisationVerification).where(OrganisationVerification.organisation_id == source_id).order_by(OrganisationVerification.created_at.desc()))
-    return {"id": source.id, "name": source.name, "organisation_type": source.organisation_type, "website": source.website, "verified": source.verified, "verification_tier": source.verification_tier, "verification_status": verification.status if verification else "not_submitted"}
+    return {**org_payload(source, role), "verification_status": verification.status if verification else "not_submitted"}
+
+
+@router.patch("/sources/{source_id}")
+async def update_source(source_id: str, payload: OrganisationUpdate, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict:
+    source, role = await org_access(db, source_id, user, MANAGER_ROLES)
+    changes = payload.model_dump(exclude_unset=True)
+    if "name" in changes and not changes["name"]:
+        raise HTTPException(status_code=422, detail="Name cannot be empty")
+    if changes.get("slug") and changes["slug"] != source.slug and not await slug_available(db, changes["slug"], source.id):
+        raise HTTPException(status_code=409, detail="That profile address is taken or reserved")
+    for field, value in changes.items():
+        if field == "slug" and not value:
+            continue
+        if field == "socials":
+            value = {key: str(url) for key, url in (value or {}).items()}
+        elif field == "website" and value is not None:
+            value = str(value)
+        elif field == "contact_email" and value is not None:
+            value = str(value).lower()
+        elif isinstance(value, str):
+            value = value.strip() or None
+        if field in {"name", "organisation_type"} and value is None:
+            continue
+        setattr(source, field, value)
+    await db.commit()
+    await db.refresh(source)
+    return org_payload(source, role)
+
+
+async def _upload_image(source_id: str, kind: str, file: UploadFile, user: User, db: AsyncSession) -> dict:
+    source, role = await org_access(db, source_id, user, MANAGER_ROLES)
+    content = await file.read(5 * 1024 * 1024 + 1)
+    try:
+        image = process_image(content, kind)
+    except ImageRejected as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Image processing is temporarily unavailable") from exc
+    try:
+        await scan_upload(content)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="The uploaded image failed malware scanning") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Upload scanning is temporarily unavailable") from exc
+    digest = hashlib.sha256(image.content).hexdigest()[:20]
+    key = f"orgs/{source.id}/{kind}-{digest}.{image.extension}"
+    try:
+        await store_public_object(key, image.content, image.content_type)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Image storage is temporarily unavailable") from exc
+    setattr(source, f"{kind}_key", key)
+    await db.commit()
+    await db.refresh(source)
+    return org_payload(source, role)
+
+
+@router.post("/sources/{source_id}/logo")
+async def upload_source_logo(source_id: str, file: UploadFile = File(...), user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict:
+    return await _upload_image(source_id, "logo", file, user, db)
+
+
+@router.post("/sources/{source_id}/banner")
+async def upload_source_banner(source_id: str, file: UploadFile = File(...), user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict:
+    return await _upload_image(source_id, "banner", file, user, db)
 
 
 @router.get("/sources/{source_id}/opportunities", response_model=list[OpportunityResponse])
 async def source_opportunities(source_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> list[OpportunityResponse]:
-    await organisation_member(source_id, user.id, db)
+    await org_access(db, source_id, user)
     result = await db.scalars(select(Opportunity).where(Opportunity.organisation_id == source_id).order_by(Opportunity.created_at.desc()))
     return [opportunity_payload(item) for item in result.all()]
 
 
 @router.post("/sources/{source_id}/evidence", status_code=201)
 async def source_evidence(source_id: str, payload: OrganisationEvidenceCreate, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict[str, str]:
-    await organisation_member(source_id, user.id, db, {"owner", "admin"})
+    await org_access(db, source_id, user, MANAGER_ROLES)
     evidence = OrganisationEvidence(organisation_id=source_id, evidence_type=payload.evidence_type, reference=payload.reference)
     db.add(evidence)
     await db.commit()
     return {"id": evidence.id, "status": evidence.status}
 
 
+@router.get("/sources/{source_id}/evidence")
+async def list_source_evidence(source_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> list[dict]:
+    await org_access(db, source_id, user, MANAGER_ROLES)
+    rows = await db.scalars(select(OrganisationEvidence).where(OrganisationEvidence.organisation_id == source_id).order_by(OrganisationEvidence.created_at.desc()))
+    return [{"id": item.id, "evidence_type": item.evidence_type, "reference": item.reference, "status": item.status, "created_at": item.created_at} for item in rows.all()]
+
+
 @router.post("/sources/{source_id}/members/invite", status_code=201)
-async def invite_source_member(source_id: str, payload: OrganisationInviteCreate, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict[str, str]:
-    await organisation_member(source_id, user.id, db, {"owner", "admin"})
-    token = secrets.token_urlsafe(32)
-    invitation = OrganisationInvitation(organisation_id=source_id, email=payload.email.lower(), role=payload.role, token_hash=hashlib.sha256(token.encode()).hexdigest(), expires_at=datetime.now(timezone.utc) + timedelta(days=7))
-    db.add(invitation)
+async def invite_source_member(source_id: str, payload: OrganisationInviteCreate, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict:
+    source, role = await org_access(db, source_id, user, MANAGER_ROLES)
+    if payload.role == "owner" and role != "owner":
+        raise HTTPException(status_code=403, detail="Only an owner can invite another owner")
+    email = payload.email.lower()
+    member = await db.scalar(select(OrganisationMembership).join(User, User.id == OrganisationMembership.user_id).where(OrganisationMembership.organisation_id == source_id, OrganisationMembership.active.is_(True), func.lower(User.email) == email))
+    if member:
+        raise HTTPException(status_code=409, detail="This person is already a member")
+    invitation, raw = await create_invitation(db, source, email, payload.role, user)
     await db.commit()
-    delivery = EmailDelivery(recipient=invitation.email, template="organisation_invitation", status="queued")
-    try:
-        provider_id, delivery_status = await send_resend_email(invitation.email, "You have been invited to Twual", "<p>You have been invited to join an organisation on Twual.</p>")
-        delivery.provider_message_id = provider_id
-        delivery.status = delivery_status
-    except Exception as exc:  # noqa: BLE001 - delivery failure is recorded without breaking the invite.
-        delivery.status = "failed"
-        delivery.error = str(exc)
-    db.add(delivery)
+    return invitation_payload(invitation, raw)
+
+
+@router.get("/sources/{source_id}/invitations")
+async def source_invitations(source_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> list[dict]:
+    await org_access(db, source_id, user, MANAGER_ROLES)
+    rows = await db.scalars(select(OrganisationInvitation).where(OrganisationInvitation.organisation_id == source_id, OrganisationInvitation.status == "pending").order_by(OrganisationInvitation.created_at.desc()))
+    return [invitation_payload(item) for item in rows.all() if not is_expired(item.expires_at)]
+
+
+@router.delete("/sources/{source_id}/invitations/{invitation_id}", status_code=204)
+async def revoke_source_invitation(source_id: str, invitation_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> Response:
+    _, role = await org_access(db, source_id, user, MANAGER_ROLES)
+    invitation = await db.scalar(select(OrganisationInvitation).where(OrganisationInvitation.id == invitation_id, OrganisationInvitation.organisation_id == source_id))
+    if not invitation:
+        raise HTTPException(status_code=404, detail="Invitation not found")
+    if invitation.role == "owner" and role != "owner":
+        raise HTTPException(status_code=403, detail="Only an owner can revoke an owner invitation")
+    invitation.status = "revoked"
     await db.commit()
-    return {"id": invitation.id, "status": "pending", "invite_token": token if get_settings().app_env == "development" else ""}
+    return Response(status_code=204)
 
 
 @router.get("/sources/{source_id}/members")
 async def source_members(source_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> list[dict]:
-    await organisation_member(source_id, user.id, db, {"owner", "admin"})
-    rows = await db.execute(select(OrganisationMembership, User).join(User, User.id == OrganisationMembership.user_id).where(OrganisationMembership.organisation_id == source_id, OrganisationMembership.active.is_(True)))
-    return [{"user_id": member.user_id, "email": member_user.email, "full_name": member_user.full_name, "role": member.role} for member, member_user in rows.all()]
+    await org_access(db, source_id, user, MANAGER_ROLES)
+    return await members_payload(db, source_id)
 
 
-@router.post("/sources/invitations/{invitation_id}/accept")
-async def accept_source_invitation(invitation_id: str, payload: ActionTokenRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict[str, str]:
-    invitation = await db.get(OrganisationInvitation, invitation_id)
-    if not invitation or invitation.status != "pending" or invitation.email != user.email or invitation.token_hash != hashlib.sha256(payload.token.encode()).hexdigest() or is_expired(invitation.expires_at):
-        raise HTTPException(status_code=400, detail="Invalid or expired organisation invitation")
-    existing = await db.scalar(select(OrganisationMembership).where(OrganisationMembership.organisation_id == invitation.organisation_id, OrganisationMembership.user_id == user.id))
-    if not existing:
-        db.add(OrganisationMembership(organisation_id=invitation.organisation_id, user_id=user.id, role=invitation.role))
-    invitation.status = "accepted"
+async def _target_membership(db: AsyncSession, source_id: str, member_user_id: str) -> OrganisationMembership:
+    membership = await db.scalar(select(OrganisationMembership).where(OrganisationMembership.organisation_id == source_id, OrganisationMembership.user_id == member_user_id, OrganisationMembership.active.is_(True)))
+    if not membership:
+        raise HTTPException(status_code=404, detail="Member not found")
+    return membership
+
+
+@router.patch("/sources/{source_id}/members/{member_user_id}")
+async def change_member_role(source_id: str, member_user_id: str, payload: MemberRoleUpdate, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> list[dict]:
+    _, role = await org_access(db, source_id, user, MANAGER_ROLES)
+    target = await _target_membership(db, source_id, member_user_id)
+    if role != "owner" and (target.role == "owner" or payload.role == "owner"):
+        raise HTTPException(status_code=403, detail="Only an owner can change owner roles")
+    if target.role == "owner" and payload.role != "owner" and await active_owner_count(db, source_id) <= 1:
+        raise HTTPException(status_code=409, detail="An organisation must keep at least one owner")
+    target.role = payload.role
     await db.commit()
-    return {"status": "accepted", "organisation_id": invitation.organisation_id}
+    return await members_payload(db, source_id)
+
+
+@router.delete("/sources/{source_id}/members/{member_user_id}", status_code=204)
+async def remove_member(source_id: str, member_user_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> Response:
+    if member_user_id == user.id:
+        _, role = await org_access(db, source_id, user)  # anyone may leave
+    else:
+        _, role = await org_access(db, source_id, user, MANAGER_ROLES)
+    target = await _target_membership(db, source_id, member_user_id)
+    if target.role == "owner" and member_user_id != user.id and role != "owner":
+        raise HTTPException(status_code=403, detail="Only an owner can remove an owner")
+    if target.role == "owner" and await active_owner_count(db, source_id) <= 1:
+        raise HTTPException(status_code=409, detail="An organisation must keep at least one owner")
+    target.active = False
+    await db.commit()
+    return Response(status_code=204)
 
 
 @router.post("/sources/{source_id}/opportunities", response_model=OpportunityResponse, status_code=201)
 async def source_opportunity(source_id: str, payload: OpportunityCreate, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> OpportunityResponse:
-    source = await db.get(Organisation, source_id)
-    if not source:
-        raise HTTPException(status_code=404, detail="Organisation not found")
-    await organisation_member(source_id, user.id, db, {"owner", "admin", "editor"})
+    source, _ = await org_access(db, source_id, user, EDITOR_ROLES)
+    require_postable(source)
     item = Opportunity(**payload.model_dump(), organisation_id=source.id, status=OpportunityStatus.DRAFT)
     item.application_url = str(item.application_url)
     item.source_url = str(item.source_url)
+    item.fit_metadata = {"source": {"name": source.name, "tier": VERIFIED_LABEL if source.verified else "Reviewed Source", "initials": "".join(word[0] for word in source.name.split()[:2]).upper() or "TS"}}
     db.add(item)
     await db.flush()
     prior_posts = int(await db.scalar(select(func.count()).select_from(OpportunitySubmission).where(OpportunitySubmission.organisation_id == source.id)) or 0)
@@ -165,7 +380,7 @@ async def source_opportunity(source_id: str, payload: OpportunityCreate, user: U
 
 @router.patch("/sources/{source_id}/opportunities/{opportunity_id}", response_model=OpportunityResponse)
 async def update_source_opportunity(source_id: str, opportunity_id: str, payload: SourceOpportunityUpdate, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> OpportunityResponse:
-    await organisation_member(source_id, user.id, db, {"owner", "admin", "editor"})
+    await org_access(db, source_id, user, EDITOR_ROLES)
     item = await db.scalar(select(Opportunity).where(Opportunity.id == opportunity_id, Opportunity.organisation_id == source_id))
     if not item or item.status not in {OpportunityStatus.DRAFT, OpportunityStatus.REJECTED}:
         raise HTTPException(status_code=404, detail="Editable opportunity not found")
@@ -178,7 +393,7 @@ async def update_source_opportunity(source_id: str, opportunity_id: str, payload
 
 @router.post("/sources/{source_id}/opportunities/{opportunity_id}/pause")
 async def pause_source_opportunity(source_id: str, opportunity_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict[str, str]:
-    await organisation_member(source_id, user.id, db, {"owner", "admin"})
+    await org_access(db, source_id, user, MANAGER_ROLES)
     item = await db.scalar(select(Opportunity).where(Opportunity.id == opportunity_id, Opportunity.organisation_id == source_id))
     if not item:
         raise HTTPException(status_code=404, detail="Opportunity not found")
@@ -189,18 +404,19 @@ async def pause_source_opportunity(source_id: str, opportunity_id: str, user: Us
 
 @router.post("/sources/{source_id}/opportunities/{opportunity_id}/submit", response_model=OpportunityResponse)
 async def submit_source_opportunity(source_id: str, opportunity_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> OpportunityResponse:
-    await organisation_member(source_id, user.id, db, {"owner", "admin", "editor"})
-    source = await db.get(Organisation, source_id)
+    source, _ = await org_access(db, source_id, user, EDITOR_ROLES)
+    require_postable(source)
     item = await db.scalar(select(Opportunity).where(Opportunity.id == opportunity_id, Opportunity.organisation_id == source_id))
-    submission = await db.scalar(select(OpportunitySubmission).where(OpportunitySubmission.opportunity_id == opportunity_id))
-    if not source or not item or not submission:
+    if not item:
         raise HTTPException(status_code=404, detail="Opportunity submission not found")
-    if not source.verified:
-        raise HTTPException(status_code=403, detail="Organisation verification is required before submission")
-    clean_posts = int(await db.scalar(select(func.count()).select_from(OpportunitySubmission).join(Opportunity, Opportunity.id == OpportunitySubmission.opportunity_id).where(OpportunitySubmission.organisation_id == source_id, Opportunity.status == OpportunityStatus.PUBLISHED)) or 0)
-    if clean_posts >= 3:
+    if item.status not in {OpportunityStatus.DRAFT, OpportunityStatus.REJECTED}:
+        raise HTTPException(status_code=409, detail="Only drafts and rejected opportunities can be submitted")
+    if not is_publishable(item):
+        raise HTTPException(status_code=422, detail="The deadline for this opportunity has passed")
+    if source.verified and source.status == "active":
         item.status = OpportunityStatus.PUBLISHED
-        item.verification_label = "Verified Organisation"
+        item.verification_label = VERIFIED_LABEL
+        item.published_at = datetime.now(timezone.utc)
     else:
         item.status = OpportunityStatus.PENDING_REVIEW
     await db.commit()
@@ -210,7 +426,7 @@ async def submit_source_opportunity(source_id: str, opportunity_id: str, user: U
 
 @router.get("/sources/{source_id}/analytics")
 async def source_analytics(source_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict:
-    await organisation_member(source_id, user.id, db, {"owner", "admin", "analyst"})
+    await org_access(db, source_id, user, {"owner", "admin", "analyst"})
     rows = await db.execute(select(OpportunityEvent.event_type, OpportunityEvent.opportunity_id).where(OpportunityEvent.organisation_id == source_id))
     totals: dict[str, int] = {}
     by_opportunity: dict[str, dict[str, int]] = {}
@@ -222,7 +438,7 @@ async def source_analytics(source_id: str, user: User = Depends(current_user), d
 
 @router.post("/sources/{source_id}/opportunities/{opportunity_id}/media", status_code=201)
 async def add_opportunity_media(source_id: str, opportunity_id: str, file: UploadFile = File(...), user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict[str, str]:
-    await organisation_member(source_id, user.id, db, {"owner", "admin", "editor"})
+    await org_access(db, source_id, user, EDITOR_ROLES)
     item = await db.scalar(select(Opportunity).where(Opportunity.id == opportunity_id, Opportunity.organisation_id == source_id))
     if not item:
         raise HTTPException(status_code=404, detail="Opportunity not found")
@@ -237,7 +453,8 @@ async def add_opportunity_media(source_id: str, opportunity_id: str, file: Uploa
         raise HTTPException(status_code=422, detail="The uploaded media failed malware scanning") from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail="Media scanning is temporarily unavailable") from exc
-    storage_key = f"opportunities/{opportunity_id}/{secrets.token_urlsafe(12)}-{Path(file.filename or 'media').name}"
+    safe_name = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in Path(file.filename or "media").name)[:120] or "media"
+    storage_key = f"opportunities/{opportunity_id}/{secrets.token_urlsafe(12)}-{safe_name}"
     await store_private_object(storage_key, content, file.content_type)
     media = OpportunityMedia(opportunity_id=opportunity_id, media_type=file.content_type, storage_key=storage_key)
     db.add(media)

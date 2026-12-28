@@ -1,3 +1,4 @@
+import secrets
 from datetime import datetime, timezone
 
 from fastapi import (
@@ -5,12 +6,13 @@ from fastapi import (
     Depends,
     HTTPException,
     Query,
+    Response,
 )
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..backups import backup_manifest_status
-from ..billing import apply_provider_event
+from ..billing import apply_provider_event, configured_paystack_plan_code, verification_event
 from ..config import get_settings
 from ..db import get_db
 from ..dependencies import admin_user
@@ -19,6 +21,8 @@ from ..models import (
     AuditLog,
     BillingCheckoutSession,
     BillingPayment,
+    Collection,
+    CollectionItem,
     Entitlement,
     IngestionCandidate,
     IngestionSource,
@@ -35,21 +39,42 @@ from ..models import (
     TwualOpenSeat,
     User,
 )
+from ..orgs import (
+    VERIFIED_LABEL,
+    admin_org_item,
+    create_invitation,
+    email_owners,
+    frontend_link,
+    invitation_payload,
+    reinstate_organisation,
+    slugify,
+    take_down_organisation,
+    unique_slug,
+    verify_organisation,
+)
+from ..orgs import audit as audit_org
 from ..providers import PaystackProvider
 from ..schemas import (
+    AdminOrganisationCreate,
     BillingAdminHealthResponse,
+    CollectionCreate,
+    CollectionItemsUpdate,
+    CollectionUpdate,
     IngestionCandidateResponse,
     IngestionSourceCreate,
     OpportunityResponse,
+    ReasonRequest,
     SheetSyncConfigResponse,
     SheetSyncRunDetailResponse,
     SheetSyncRunResponse,
+    SponsoredUpdate,
     TrustReportResponse,
     TwualOpenAllocateRequest,
     TwualOpenSeatCreate,
 )
 from ..sheet_sync import candidate_fields, fetch_public_csv, parse_csv, public_csv_url
 from ..storage import uses_remote_storage
+from .collections import collection_opportunities, collection_payload, full_item
 from .common import (
     is_expired,
     opportunity_payload,
@@ -62,25 +87,135 @@ from .health import health
 router = APIRouter()
 
 
+ORG_STATUSES = {"pending", "active", "suspended", "rejected"}
+
+
+async def _org_or_404(db: AsyncSession, organisation_id: str) -> Organisation:
+    org = await db.get(Organisation, organisation_id)
+    if not org:
+        raise HTTPException(status_code=404, detail="Organisation not found")
+    return org
+
+
+async def _close_verification_case(db: AsyncSession, org: Organisation, user: User, status: str, notes: str | None) -> None:
+    case = await db.scalar(select(OrganisationVerification).where(OrganisationVerification.organisation_id == org.id, OrganisationVerification.status == "pending").order_by(OrganisationVerification.created_at.desc()))
+    if not case:
+        case = OrganisationVerification(organisation_id=org.id, requested_tier="verified")
+        db.add(case)
+    case.status = status
+    case.reviewer_id = user.id
+    case.decision_notes = notes
+    case.reviewed_at = datetime.now(timezone.utc)
+
+
+async def _verify(db: AsyncSession, org: Organisation, user: User, tier: str = "verified", notes: str | None = None) -> dict:
+    if org.status == "suspended":
+        raise HTTPException(status_code=409, detail="Reinstate the organisation before verifying it")
+    changes = await verify_organisation(db, org, user, tier)
+    await _close_verification_case(db, org, user, "approved", notes)
+    await email_owners(db, org, "org_verified", {"link": frontend_link("/partners/dashboard")})
+    await db.commit()
+    await db.refresh(org)
+    return {**(await admin_org_item(db, org)), "changes": changes}
+
+
+async def _reject(db: AsyncSession, org: Organisation, user: User, reason: str) -> dict:
+    changes = await take_down_organisation(db, org, user, reason, status="rejected")
+    await _close_verification_case(db, org, user, "rejected", reason)
+    await email_owners(db, org, "org_rejected", {"link": frontend_link("/partners/dashboard"), "reason": reason})
+    await db.commit()
+    await db.refresh(org)
+    return {**(await admin_org_item(db, org)), "changes": changes}
+
+
+@router.post("/admin/organisations", status_code=201)
+async def admin_create_organisation(payload: AdminOrganisationCreate, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict:
+    """Twual staff onboard an organisation (e.g. a foundation) and invite its owner by email."""
+    org = Organisation(
+        name=payload.name.strip(), organisation_type=payload.organisation_type.strip(),
+        website=str(payload.website) if payload.website else None, description=payload.description,
+        country=payload.country, contact_email=str(payload.contact_email or payload.owner_email).lower(),
+        slug=await unique_slug(db, payload.name), status="pending", verification_tier="listed", verified=False, socials={},
+    )
+    db.add(org)
+    await db.flush()
+    db.add(OrganisationVerification(organisation_id=org.id, requested_tier="verified"))
+    audit_org(db, user, "organisation.created_by_admin", org, {"owner_email": str(payload.owner_email).lower()})
+    invitation, raw = await create_invitation(db, org, str(payload.owner_email), "owner", user)
+    if payload.verify:
+        await verify_organisation(db, org, user, "verified")
+        await _close_verification_case(db, org, user, "approved", "Verified at creation by Twual staff")
+    await db.commit()
+    await db.refresh(org)
+    return {**(await admin_org_item(db, org)), "invitation": invitation_payload(invitation, raw)}
+
+
+@router.get("/admin/organisations")
+async def admin_organisations(status: str | None = Query(default=None), _: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> list[dict]:
+    query = select(Organisation).order_by(Organisation.created_at.desc()).limit(500)
+    if status and status != "all":
+        if status not in ORG_STATUSES:
+            raise HTTPException(status_code=422, detail="Unknown organisation status")
+        query = query.where(Organisation.status == status)
+    orgs = (await db.scalars(query)).all()
+    return [await admin_org_item(db, org) for org in orgs]
+
+
+@router.get("/admin/organisations/{organisation_id}")
+async def admin_organisation(organisation_id: str, _: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict:
+    return await admin_org_item(db, await _org_or_404(db, organisation_id))
+
+
+@router.post("/admin/organisations/{organisation_id}/verify")
+async def admin_verify_organisation(organisation_id: str, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict:
+    return await _verify(db, await _org_or_404(db, organisation_id), user)
+
+
+@router.post("/admin/organisations/{organisation_id}/reject")
+async def admin_reject_organisation(organisation_id: str, payload: ReasonRequest, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict:
+    return await _reject(db, await _org_or_404(db, organisation_id), user, payload.reason)
+
+
+@router.post("/admin/organisations/{organisation_id}/suspend")
+async def admin_suspend_organisation(organisation_id: str, payload: ReasonRequest, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict:
+    org = await _org_or_404(db, organisation_id)
+    if org.status == "suspended":
+        raise HTTPException(status_code=409, detail="Organisation is already suspended")
+    changes = await take_down_organisation(db, org, user, payload.reason, status="suspended")
+    await email_owners(db, org, "org_rejected", {"link": frontend_link("/partners/dashboard"), "reason": f"Your organisation has been suspended: {payload.reason}"})
+    await db.commit()
+    await db.refresh(org)
+    return {**(await admin_org_item(db, org)), "changes": changes}
+
+
+@router.post("/admin/organisations/{organisation_id}/reinstate")
+async def admin_reinstate_organisation(organisation_id: str, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict:
+    org = await _org_or_404(db, organisation_id)
+    if org.status not in {"suspended", "rejected"}:
+        raise HTTPException(status_code=409, detail="Only suspended or rejected organisations can be reinstated")
+    changes = await reinstate_organisation(db, org, user)
+    if org.verified:
+        await email_owners(db, org, "org_verified", {"link": frontend_link("/partners/dashboard")})
+    await db.commit()
+    await db.refresh(org)
+    return {**(await admin_org_item(db, org)), "changes": changes}
+
+
 @router.post("/admin/sources/{source_id}/verify")
-async def verify_source(source_id: str, payload: dict[str, str], user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict[str, str]:
-    source = await db.get(Organisation, source_id)
-    case = await db.scalar(select(OrganisationVerification).where(OrganisationVerification.organisation_id == source_id, OrganisationVerification.status == "pending").order_by(OrganisationVerification.created_at.desc()))
-    if not source or not case:
-        raise HTTPException(status_code=404, detail="Pending verification case not found")
+async def verify_source(source_id: str, payload: dict[str, str], user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict:
+    """Legacy alias: {decision: approve|reject, notes?, tier?}."""
+    org = await _org_or_404(db, source_id)
     decision = payload.get("decision", "approve")
     if decision not in {"approve", "reject"}:
         raise HTTPException(status_code=422, detail="Decision must be approve or reject")
-    case.status = "approved" if decision == "approve" else "rejected"
-    case.reviewer_id = user.id
-    case.decision_notes = payload.get("notes")
-    case.reviewed_at = datetime.now(timezone.utc)
     if decision == "approve":
-        source.verified = True
-        source.verification_tier = payload.get("tier", case.requested_tier)
-    db.add(AuditLog(actor_id=user.id, action=f"source_verification.{case.status}", entity_type="organisation", entity_id=source.id, metadata_json={"tier": source.verification_tier}))
-    await db.commit()
-    return {"organisation_id": source.id, "status": case.status, "verification_tier": source.verification_tier}
+        result = await _verify(db, org, user, payload.get("tier") or "verified", payload.get("notes"))
+        return {**result, "organisation_id": org.id, "status": "approved"}
+    reason = (payload.get("notes") or payload.get("reason") or "").strip()
+    if len(reason) < 3:
+        raise HTTPException(status_code=422, detail="A rejection reason is required")
+    result = await _reject(db, org, user, reason)
+    return {**result, "organisation_id": org.id, "status": "rejected"}
 
 
 @router.get("/admin/source-verifications")
@@ -416,22 +551,151 @@ async def reject_candidate(candidate_id: str, user: User = Depends(admin_user), 
     return {"status": "rejected", "candidate_id": candidate.id}
 
 
-@router.post("/admin/opportunities/{opportunity_id}/approve", response_model=OpportunityResponse)
-async def approve(opportunity_id: str, _: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> OpportunityResponse:
+async def _review_target(db: AsyncSession, opportunity_id: str) -> tuple[Opportunity, Organisation | None]:
     item = await db.get(Opportunity, opportunity_id)
     if not item:
         raise HTTPException(status_code=404, detail="Opportunity not found")
+    org = await db.get(Organisation, item.organisation_id) if item.organisation_id else None
+    return item, org
+
+
+@router.post("/admin/opportunities/{opportunity_id}/approve", response_model=OpportunityResponse)
+async def approve(opportunity_id: str, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> OpportunityResponse:
+    item, org = await _review_target(db, opportunity_id)
     if item.deadline and is_expired(item.deadline):
         raise HTTPException(status_code=422, detail="Expired opportunities cannot be published")
-    if item.organisation_id:
-        source = await db.get(Organisation, item.organisation_id)
-        if not source or not source.verified:
-            raise HTTPException(status_code=403, detail="Organisation verification is required before publication")
+    if org and org.status in {"suspended", "rejected"}:
+        raise HTTPException(status_code=403, detail="This organisation is suspended or was not approved")
     item.status = OpportunityStatus.PUBLISHED
-    item.verification_label = "Reviewed Source"
+    item.verification_label = VERIFIED_LABEL if org and org.verified else "Reviewed Source"
+    item.published_at = item.published_at or datetime.now(timezone.utc)
+    metadata = dict(item.fit_metadata or {})
+    metadata["review"] = {"status": "approved", "reviewed_at": datetime.now(timezone.utc).isoformat()}
+    item.fit_metadata = metadata
+    db.add(AuditLog(actor_id=user.id, action="opportunity.approved", entity_type="opportunity", entity_id=item.id, metadata_json={"organisation_id": item.organisation_id}))
+    if org:
+        await email_owners(db, org, "opportunity_approved", {"title": item.title, "link": frontend_link(f"/o/{item.share_code}")})
     await db.commit()
     await db.refresh(item)
     return opportunity_payload(item)
+
+
+@router.post("/admin/opportunities/{opportunity_id}/reject", response_model=OpportunityResponse)
+async def reject_opportunity(opportunity_id: str, payload: ReasonRequest, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> OpportunityResponse:
+    item, org = await _review_target(db, opportunity_id)
+    item.status = OpportunityStatus.REJECTED
+    metadata = dict(item.fit_metadata or {})
+    metadata["review"] = {"status": "rejected", "reason": payload.reason, "reviewed_at": datetime.now(timezone.utc).isoformat()}
+    item.fit_metadata = metadata
+    db.add(AuditLog(actor_id=user.id, action="opportunity.rejected", entity_type="opportunity", entity_id=item.id, metadata_json={"organisation_id": item.organisation_id, "reason": payload.reason}))
+    if org:
+        await email_owners(db, org, "opportunity_rejected", {"title": item.title, "link": frontend_link("/partners/dashboard"), "reason": payload.reason})
+    await db.commit()
+    await db.refresh(item)
+    return opportunity_payload(item)
+
+
+@router.post("/admin/opportunities/{opportunity_id}/sponsored")
+async def set_opportunity_sponsored(opportunity_id: str, payload: SponsoredUpdate, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict:
+    item, _ = await _review_target(db, opportunity_id)
+    item.sponsored = payload.sponsored
+    db.add(AuditLog(actor_id=user.id, action="opportunity.sponsored" if payload.sponsored else "opportunity.unsponsored", entity_type="opportunity", entity_id=item.id, metadata_json={}))
+    await db.commit()
+    return {"id": item.id, "sponsored": item.sponsored}
+
+
+async def _collection_or_404(db: AsyncSession, collection_id: str) -> Collection:
+    collection = await db.get(Collection, collection_id)
+    if not collection:
+        raise HTTPException(status_code=404, detail="Collection not found")
+    return collection
+
+
+async def _admin_collection_payload(db: AsyncSession, collection: Collection) -> dict:
+    items = await collection_opportunities(db, collection.id, public=False)
+    return collection_payload(collection, [full_item(item) for item in items])
+
+
+async def _set_collection_items(db: AsyncSession, collection: Collection, opportunity_ids: list[str]) -> None:
+    ordered = list(dict.fromkeys(opportunity_ids))
+    if ordered:
+        found = set((await db.scalars(select(Opportunity.id).where(Opportunity.id.in_(ordered)))).all())
+        missing = [item for item in ordered if item not in found]
+        if missing:
+            raise HTTPException(status_code=422, detail=f"Unknown opportunity ids: {', '.join(missing[:5])}")
+    existing = await db.scalars(select(CollectionItem).where(CollectionItem.collection_id == collection.id))
+    for row in existing.all():
+        await db.delete(row)
+    await db.flush()
+    for position, opportunity_id in enumerate(ordered):
+        db.add(CollectionItem(collection_id=collection.id, opportunity_id=opportunity_id, position=position))
+
+
+def _check_window(starts_at: datetime | None, ends_at: datetime | None) -> None:
+    if starts_at and ends_at:
+        start = starts_at if starts_at.tzinfo else starts_at.replace(tzinfo=timezone.utc)
+        end = ends_at if ends_at.tzinfo else ends_at.replace(tzinfo=timezone.utc)
+        if end <= start:
+            raise HTTPException(status_code=422, detail="ends_at must be after starts_at")
+
+
+@router.get("/admin/collections")
+async def admin_collections(_: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> list[dict]:
+    collections = (await db.scalars(select(Collection).order_by(Collection.created_at.desc()))).all()
+    return [await _admin_collection_payload(db, item) for item in collections]
+
+
+@router.post("/admin/collections", status_code=201)
+async def admin_create_collection(payload: CollectionCreate, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict:
+    _check_window(payload.starts_at, payload.ends_at)
+    slug = payload.slug or slugify(payload.title)
+    if await db.scalar(select(Collection.id).where(Collection.slug == slug)):
+        if payload.slug:
+            raise HTTPException(status_code=409, detail="A collection with this slug already exists")
+        slug = f"{slug[:52]}-{secrets.token_hex(3)}"
+    collection = Collection(slug=slug, title=payload.title, description=payload.description, kind=payload.kind, published=payload.published, starts_at=payload.starts_at, ends_at=payload.ends_at, created_by=user.id)
+    db.add(collection)
+    await db.flush()
+    await _set_collection_items(db, collection, payload.opportunity_ids)
+    db.add(AuditLog(actor_id=user.id, action="collection.created", entity_type="collection", entity_id=collection.id, metadata_json={"slug": slug}))
+    await db.commit()
+    return await _admin_collection_payload(db, collection)
+
+
+@router.patch("/admin/collections/{collection_id}")
+async def admin_update_collection(collection_id: str, payload: CollectionUpdate, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict:
+    collection = await _collection_or_404(db, collection_id)
+    changes = payload.model_dump(exclude_unset=True)
+    if changes.get("slug") and changes["slug"] != collection.slug and await db.scalar(select(Collection.id).where(Collection.slug == changes["slug"])):
+        raise HTTPException(status_code=409, detail="A collection with this slug already exists")
+    _check_window(changes.get("starts_at", collection.starts_at), changes.get("ends_at", collection.ends_at))
+    for field, value in changes.items():
+        if field in {"slug", "title", "kind", "published"} and value is None:
+            continue
+        setattr(collection, field, value)
+    db.add(AuditLog(actor_id=user.id, action="collection.updated", entity_type="collection", entity_id=collection.id, metadata_json={"fields": sorted(changes)}))
+    await db.commit()
+    await db.refresh(collection)
+    return await _admin_collection_payload(db, collection)
+
+
+@router.delete("/admin/collections/{collection_id}", status_code=204)
+async def admin_delete_collection(collection_id: str, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> Response:
+    collection = await _collection_or_404(db, collection_id)
+    await _set_collection_items(db, collection, [])
+    await db.delete(collection)
+    db.add(AuditLog(actor_id=user.id, action="collection.deleted", entity_type="collection", entity_id=collection_id, metadata_json={"slug": collection.slug}))
+    await db.commit()
+    return Response(status_code=204)
+
+
+@router.put("/admin/collections/{collection_id}/items")
+async def admin_set_collection_items(collection_id: str, payload: CollectionItemsUpdate, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict:
+    collection = await _collection_or_404(db, collection_id)
+    await _set_collection_items(db, collection, payload.opportunity_ids)
+    db.add(AuditLog(actor_id=user.id, action="collection.items_set", entity_type="collection", entity_id=collection.id, metadata_json={"count": len(payload.opportunity_ids)}))
+    await db.commit()
+    return await _admin_collection_payload(db, collection)
 
 
 @router.get("/admin/reports", response_model=list[TrustReportResponse])
@@ -505,7 +769,7 @@ async def operations_status(_: User = Depends(admin_user), db: AsyncSession = De
         "billing": {
             "configured": bool(settings.paystack_secret_key),
             "environment": "live" if settings.paystack_secret_key.startswith("sk_live") else "test" if settings.paystack_secret_key else "not_configured",
-            "plan_code_configured": bool(settings.paystack_plus_plan_code),
+            "plan_code_configured": bool(configured_paystack_plan_code()),
             "webhook_url_configured": bool(settings.paystack_webhook_url),
             "last_received_webhook": received.created_at if received else None,
             "last_processed_webhook": processed.created_at if processed else None,
@@ -542,16 +806,20 @@ async def billing_admin_reconcile(reference: str, user: User = Depends(admin_use
         result = await PaystackProvider().verify_transaction(reference)
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Paystack verification is temporarily unavailable") from exc
-    provider_id = f"admin-verification:{reference}:{result.get('id') or result.get('status', 'unknown')}"
-    event = await db.scalar(select(PaymentEvent).where(PaymentEvent.provider_event_id == provider_id))
-    if not event:
-        event_name = "charge.success" if str(result.get("status", "")).lower() == "success" else "charge.failed"
-        event = PaymentEvent(provider_event_id=provider_id, event_type=event_name, payload={"event": event_name, "data": result}, processed=True)
-        db.add(event)
-        await apply_provider_event(db, event_name, event.payload)
-    db.add(AuditLog(actor_id=user.id, action="billing.reconcile", entity_type="billing_checkout_session", entity_id=checkout.id, metadata_json={"reference": reference, "provider_status": result.get("status")}))
+    event_name, provider_status = verification_event(result)
+    outcome = "pending"
+    if event_name:
+        provider_id = f"admin-verification:{reference}:{result.get('id') or 'unknown'}:{provider_status}"
+        event = await db.scalar(select(PaymentEvent).where(PaymentEvent.provider_event_id == provider_id))
+        if not event:
+            event = PaymentEvent(provider_event_id=provider_id, event_type=event_name, payload={"event": event_name, "data": result}, processed=True)
+            db.add(event)
+            outcome = await apply_provider_event(db, event_name, event.payload)
+        else:
+            outcome = "duplicate"
+    db.add(AuditLog(actor_id=user.id, action="billing.reconcile", entity_type="billing_checkout_session", entity_id=checkout.id, metadata_json={"reference": reference, "provider_status": provider_status, "outcome": outcome}))
     await db.commit()
-    return {"reference": reference, "provider_status": str(result.get("status", "unknown")), "processed": True}
+    return {"reference": reference, "provider_status": provider_status, "processed": event_name is not None, "outcome": outcome}
 
 
 @router.get("/admin/analytics/overview")
