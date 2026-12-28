@@ -31,8 +31,6 @@ from ..models import (
 )
 from ..schemas import (
     AccountDeletionRequest,
-    EmailPreferenceUpdate,
-    NotificationResponse,
     OnboardingResponse,
     OnboardingUpdate,
     ProfileUpdate,
@@ -184,47 +182,3 @@ async def delete_account(payload: AccountDeletionRequest, user: User = Depends(c
     user.password_hash = None
     user.email_verified = False
     await db.commit()
-
-
-@router.get("/notifications", response_model=list[NotificationResponse])
-async def notifications(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> list[NotificationResponse]:
-    result = await db.scalars(select(Notification).where(Notification.user_id == user.id).order_by(Notification.created_at.desc()).limit(50))
-    return [NotificationResponse.model_validate(item) for item in result.all()]
-
-
-@router.post("/notifications/{notification_id}/read", response_model=NotificationResponse)
-async def mark_notification_read(notification_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> NotificationResponse:
-    item = await db.scalar(select(Notification).where(Notification.id == notification_id, Notification.user_id == user.id))
-    if not item:
-        raise HTTPException(status_code=404, detail="Notification not found")
-    item.read_at = datetime.now(timezone.utc)
-    await db.commit()
-    await db.refresh(item)
-    return NotificationResponse.model_validate(item)
-
-
-@router.get("/me/email-preferences")
-async def email_preferences(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict:
-    preferences = await db.scalar(select(EmailPreference).where(EmailPreference.user_id == user.id))
-    if not preferences:
-        preferences = EmailPreference(user_id=user.id)
-        db.add(preferences)
-        await db.commit()
-    return {"transactional": preferences.transactional, "opportunity_digest": preferences.opportunity_digest, "deadline_reminders": preferences.deadline_reminders, "source_updates": preferences.source_updates}
-
-
-@router.patch("/me/email-preferences")
-async def update_email_preferences(payload: EmailPreferenceUpdate, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict:
-    preferences = await db.scalar(select(EmailPreference).where(EmailPreference.user_id == user.id))
-    if not preferences:
-        preferences = EmailPreference(user_id=user.id)
-        db.add(preferences)
-    for field, value in payload.model_dump(exclude_unset=True).items():
-        setattr(preferences, field, value)
-    await db.commit()
-    return {"status": "updated"}
-
-
-@router.patch("/me/preferences")
-async def update_preferences(payload: EmailPreferenceUpdate, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict:
-    return await update_email_preferences(payload, user, db)

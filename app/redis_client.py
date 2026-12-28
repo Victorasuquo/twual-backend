@@ -27,3 +27,9 @@ async def close_redis() -> None:
     if _client is not None:
         await _client.aclose()
         _client = None
+
+
+def reset_redis_client() -> None:
+    """Forget the client without touching its event loop (used at the start of Celery tasks)."""
+    global _client
+    _client = None

@@ -57,3 +57,9 @@ async def close_mongo() -> None:
     if _client is not None:
         _client.close()
         _client = None
+
+
+def reset_mongo_client() -> None:
+    """Forget the client without touching its event loop (used at the start of Celery tasks)."""
+    global _client
+    _client = None
