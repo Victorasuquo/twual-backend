@@ -218,7 +218,7 @@ def test_unsubscribe_token_valid_invalid_and_tampered() -> None:
 
 
 def _register(client: TestClient) -> tuple[str, dict]:
-    response = client.post("/api/v1/auth/register", json={"email": email(), "full_name": "Notify Runner", "password": "password123"})
+    response = client.post("/api/v1/auth/register", json={"email": email(), "full_name": "Notify Runner", "password": "password123", "accept_terms": True})
     assert response.status_code == 201
     access = response.json()["access_token"]
     me = client.get("/api/v1/me", headers={"Authorization": f"Bearer {access}"}).json()
