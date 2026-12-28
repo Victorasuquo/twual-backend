@@ -92,3 +92,17 @@ async def read_private_object(key: str) -> bytes:
         response = await asyncio.to_thread(_client().get_object, Bucket=settings.storage_bucket, Key=key)
         return await asyncio.to_thread(response["Body"].read)
     return await asyncio.to_thread(_local_path(key).read_bytes)
+
+
+def public_url(key: str | None) -> str | None:
+    """Public URL for an object in the public R2 bucket (logos, banners). Contract owned by workstream C.
+
+    With STORAGE_PUBLIC_BASE_URL set (e.g. https://media.twual.com) the object is served by the
+    R2 custom domain; in local development it is served by the API at /api/v1/public/media/{key}.
+    """
+    if not key:
+        return None
+    settings = get_settings()
+    if settings.storage_public_base_url:
+        return f"{settings.storage_public_base_url.rstrip('/')}/{key}"
+    return f"{settings.public_api_url.rstrip('/')}{settings.api_prefix}/public/media/{key}"

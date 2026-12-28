@@ -19,15 +19,29 @@ class Settings(BaseSettings):
     cors_origins: str = ""
     google_client_id: str = ""
     google_client_secret: str = ""
+    # Public URL of this API (used to build the Google OAuth redirect URI and email links to the API).
+    public_api_url: str = "http://localhost:8000"
+    # Comma-separated emails promoted to admin when they sign in with a verified email.
+    admin_emails: str = ""
+    # Only ever honoured with SQLite: return verification/reset tokens in API responses for local testing.
+    expose_dev_tokens: bool = False
+    metrics_token: str = ""
+    # Comma-separated proxy IPs/CIDRs whose X-Forwarded-For is trusted (the AWS ALB). "*" trusts any.
+    forwarded_allow_ips: str = ""
+    auth_rate_limit_per_minute: int = 10
     google_sheets_spreadsheet_id: str = "1KRHz5ZixOpoAl_iWQhm6RsAXXe5itJxVf-nyw6BCojM"
     google_sheets_source_url: str = "https://docs.google.com/spreadsheets/d/1KRHz5ZixOpoAl_iWQhm6RsAXXe5itJxVf-nyw6BCojM/edit?usp=sharing"
     google_sheets_opportunities_tab: str = "Opportunities"
     google_sheets_sync_enabled: bool = True
     google_sheets_request_timeout_seconds: float = 20.0
+    site_metrics_sheet_name: str = "Website Metrics"
+    site_metrics_range: str = "B23:B200"
     paystack_secret_key: str = ""
     paystack_public_key: str = ""
-    paystack_plus_plan_code: str = ""
+    paystack_plus_plan_code: str = ""  # legacy name; PAYSTACK_PRO_PLAN_CODE takes precedence
     paystack_plus_amount: int = 99900
+    paystack_pro_plan_code: str = ""
+    paystack_pro_amount: int = 99900  # kobo: N999.00 a month
     paystack_currency: str = "NGN"
     paystack_callback_url: str = ""
     paystack_webhook_url: str = ""
@@ -35,7 +49,12 @@ class Settings(BaseSettings):
     billing_reconciliation_enabled: bool = True
     billing_webhook_processing_enabled: bool = True
     resend_api_key: str = ""
-    resend_from_email: str = "Twual <hello@twual.app>"
+    resend_from_email: str = "Twual <hello@twual.com>"
+    resend_notifications_from_email: str = "Twual <notifications@notify.twual.com>"
+    resend_reply_to: str = "hello@twual.com"
+    # Signs one-click unsubscribe links; defaults to a value derived from JWT_SECRET.
+    unsubscribe_secret: str = ""
+    free_daily_opportunity_limit: int = 5
     mongo_server_selection_timeout_ms: int = 5000
     mongo_max_pool_size: int = 20
     mongo_min_pool_size: int = 2
@@ -46,6 +65,9 @@ class Settings(BaseSettings):
     storage_access_key: str = ""
     storage_secret_key: str = ""
     storage_required: bool = False
+    # Cloudflare R2 public bucket for logos and banners, served from a custom domain.
+    storage_public_bucket: str = "twual-public"
+    storage_public_base_url: str = ""
     upload_dir: str = "uploads"
     rate_limit_enabled: bool = True
     rate_limit_per_minute: int = 120
