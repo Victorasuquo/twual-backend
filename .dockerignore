@@ -7,3 +7,7 @@ __pycache__
 uploads
 .git
 .gitignore
+tests
+docs
+*.bak
+_migration_*
