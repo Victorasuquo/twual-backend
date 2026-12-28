@@ -4,12 +4,22 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .backups import backup_manifest_status
+from .billing import apply_provider_event, process_payment_event_by_id
 from .config import get_settings
 from .db import database_ready, get_db
 from .dependencies import admin_user, current_user
@@ -43,9 +53,9 @@ from .models import (
     PaymentEvent,
     Resume,
     RunnerProfile,
-    Subscription,
     SheetSyncRow,
     SheetSyncRun,
+    Subscription,
     TrustReport,
     TwualOpenSeat,
     User,
@@ -53,11 +63,17 @@ from .models import (
 from .mongo import mongo_ready
 from .observability import metrics_payload
 from .providers import PaystackProvider, send_resend_email, verify_paystack_signature
-from .billing import apply_provider_event, process_payment_event_by_id, verify_and_apply_charge
 from .redis_client import redis_ready
 from .schemas import (
     AccountDeletionRequest,
     ActionTokenRequest,
+    BillingAdminHealthResponse,
+    BillingCheckoutRequest,
+    BillingCheckoutResponse,
+    BillingCheckoutStatusResponse,
+    BillingPaymentResponse,
+    BillingPlanResponse,
+    BillingSummaryResponse,
     EmailPreferenceUpdate,
     FeedbackRequest,
     IngestionCandidateResponse,
@@ -78,6 +94,10 @@ from .schemas import (
     RefreshRequest,
     RegisterRequest,
     ResumeResponse,
+    SheetSyncConfigResponse,
+    SheetSyncRowResponse,
+    SheetSyncRunDetailResponse,
+    SheetSyncRunResponse,
     SourceOpportunityUpdate,
     SubscriptionResponse,
     TokenResponse,
@@ -85,17 +105,6 @@ from .schemas import (
     TrustReportResponse,
     TwualOpenAllocateRequest,
     TwualOpenSeatCreate,
-    BillingCheckoutRequest,
-    BillingCheckoutResponse,
-    BillingCheckoutStatusResponse,
-    BillingPaymentResponse,
-    BillingPlanResponse,
-    BillingSummaryResponse,
-    BillingAdminHealthResponse,
-    SheetSyncConfigResponse,
-    SheetSyncRunDetailResponse,
-    SheetSyncRunResponse,
-    SheetSyncRowResponse,
 )
 from .security import (
     create_access_token,
@@ -105,8 +114,8 @@ from .security import (
     verify_password,
 )
 from .services import ranked_opportunities
-from .storage import store_private_object, uses_remote_storage
 from .sheet_sync import candidate_fields, fetch_public_csv, parse_csv, public_csv_url
+from .storage import store_private_object, uses_remote_storage
 
 router = APIRouter()
 MAX_RESUME_BYTES = 5 * 1024 * 1024
@@ -1333,7 +1342,7 @@ async def sync_public_opportunity_sheet(user: User = Depends(admin_user), db: As
     if settings.mongodb_url:
         try:
             raw_snapshot_ref = await persist_raw_snapshot(public_csv_url(settings), content, "text/csv")
-        except Exception as exc:  # keep local/admin preview usable while surfacing the warning
+        except Exception as exc:  # noqa: BLE001 - keep admin preview usable while surfacing the warning
             run.error_message = f"Mongo raw snapshot unavailable: {exc}"[:1000]
 
     source = await db.scalar(select(IngestionSource).where(IngestionSource.source_url == settings.google_sheets_source_url))

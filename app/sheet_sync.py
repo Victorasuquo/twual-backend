@@ -14,14 +14,12 @@ import json
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from typing import Any
-from urllib.parse import quote
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo
 
 import httpx
 
 from .config import Settings
-
 
 SHEET_HEADERS = {
     "record_id": "Opportunity ID",
@@ -97,10 +95,13 @@ async def fetch_public_csv(settings: Settings) -> bytes:
     ) as client:
         response = await client.get(public_csv_url(settings))
         response.raise_for_status()
-        if "text/csv" not in response.headers.get("content-type", "") and not response.content.startswith(b"\xef\xbb\xbf\""):
-            # Google sometimes returns a CSV download with a generic content type.
-            if b"Opportunity ID" not in response.content[:5000]:
-                raise RuntimeError("The public Google Sheet did not return an Opportunities CSV")
+        # Google sometimes returns a CSV download with a generic content type.
+        if (
+            "text/csv" not in response.headers.get("content-type", "")
+            and not response.content.startswith(b"\xef\xbb\xbf\"")
+            and b"Opportunity ID" not in response.content[:5000]
+        ):
+            raise RuntimeError("The public Google Sheet did not return an Opportunities CSV")
         return response.content
 
 
@@ -136,7 +137,7 @@ def _deadline(value: str) -> datetime | None:
         parsed = date.fromisoformat(cleaned[:10])
     except ValueError:
         try:
-            parsed = datetime.fromisoformat(cleaned.replace("Z", "+00:00")).date()
+            parsed = datetime.fromisoformat(cleaned).date()
         except ValueError:
             return None
     # A date-only deadline means the opportunity closes at the end of that day

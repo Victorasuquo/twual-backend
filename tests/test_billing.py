@@ -4,9 +4,8 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
-from app.main import app
-
 from app.config import get_settings
+from app.main import app
 from app.providers import verify_paystack_signature
 
 
