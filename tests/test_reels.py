@@ -42,7 +42,7 @@ def mock_oembed(monkeypatch):
 
 def register(client: TestClient, domain: str = "example.org") -> tuple[str, str]:
     email = f"user-{uuid4()}@{domain}"
-    response = client.post(f"{API}/auth/register", json={"email": email, "full_name": "Ada Runner", "password": "password123"})
+    response = client.post(f"{API}/auth/register", json={"email": email, "full_name": "Ada Runner", "password": "password123", "accept_terms": True})
     assert response.status_code == 201, response.text
     body = response.json()
     token = body["access_token"]
@@ -289,7 +289,7 @@ def test_feed_pagination_anonymous_and_ranking_signed_in() -> None:
 
 def test_refresh_token_is_not_accepted_as_optional_auth() -> None:
     with TestClient(app) as client:
-        body = client.post(f"{API}/auth/register", json={"email": f"r-{uuid4()}@example.org", "full_name": "Ref Runner", "password": "password123"}).json()
+        body = client.post(f"{API}/auth/register", json={"email": f"r-{uuid4()}@example.org", "full_name": "Ref Runner", "password": "password123", "accept_terms": True}).json()
         admin_token, _ = make_admin(client)
         reel = client.post(f"{API}/admin/reels", headers=h(admin_token), json={"url": yt()}).json()
         # Using the refresh token without an anon id must not identify the user.
