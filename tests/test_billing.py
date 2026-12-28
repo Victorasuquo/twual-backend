@@ -25,7 +25,7 @@ def test_paystack_signature_is_verified() -> None:
 def test_runner_can_read_billing_summary_without_provider_credentials() -> None:
     email = f"billing-{uuid4()}@example.com"
     with TestClient(app) as client:
-        registration = client.post("/api/v1/auth/register", json={"email": email, "full_name": "Billing Runner", "password": "password123"})
+        registration = client.post("/api/v1/auth/register", json={"email": email, "full_name": "Billing Runner", "password": "password123", "accept_terms": True})
         assert registration.status_code == 201
         token = registration.json()["access_token"]
         plans = client.get("/api/v1/billing/plans")

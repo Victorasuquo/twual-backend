@@ -50,6 +50,9 @@ async def me(user: User = Depends(current_user), db: AsyncSession = Depends(get_
         "email": user.email,
         "full_name": user.full_name,
         "role": user.role,
+        "email_verified": user.email_verified,
+        "has_password": bool(user.password_hash),
+        "google_linked": bool(user.google_sub),
         "profile": {
             "id": profile.id,
             "nationality": profile.nationality,
@@ -181,4 +184,8 @@ async def delete_account(payload: AccountDeletionRequest, user: User = Depends(c
     user.full_name = "Deleted Runner"
     user.password_hash = None
     user.email_verified = False
+    user.google_sub = None
+    user.avatar_url = None
+    user.deleted_at = datetime.now(timezone.utc)
+    user.token_version = int(user.token_version or 0) + 1  # revoke every session
     await db.commit()

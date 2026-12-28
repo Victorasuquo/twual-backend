@@ -1,5 +1,7 @@
 from functools import lru_cache
+from urllib.parse import urlsplit
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -52,6 +54,8 @@ class Settings(BaseSettings):
     resend_from_email: str = "Twual <hello@twual.com>"
     resend_notifications_from_email: str = "Twual <notifications@notify.twual.com>"
     resend_reply_to: str = "hello@twual.com"
+    # Comma-separated sender domains allowed in production (subdomains included).
+    resend_allowed_domains: str = "twual.com"
     # Signs one-click unsubscribe links; defaults to a value derived from JWT_SECRET.
     unsubscribe_secret: str = ""
     free_daily_opportunity_limit: int = 5
@@ -87,10 +91,70 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", case_sensitive=False, extra="ignore")
 
+    @field_validator("app_env", mode="before")
+    @classmethod
+    def _normalise_app_env(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env.lower() == "production"
+
+    @property
+    def is_development(self) -> bool:
+        return self.app_env.lower() == "development"
+
+    @property
+    def uses_sqlite(self) -> bool:
+        return self.database_url.startswith("sqlite")
+
+    @property
+    def admin_email_set(self) -> set[str]:
+        return {item.strip().lower() for item in self.admin_emails.split(",") if item.strip()}
+
 
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+# Values that must never reach production as JWT_SECRET (.env.example, docs, and code defaults).
+PLACEHOLDER_SECRETS = {
+    "dev-only-secret-change-this-before-deployment-1234567890",
+    "replace-with-a-long-random-secret",
+    "change-me",
+    "changeme",
+    "secret",
+    "jwt-secret",
+}
+_PLACEHOLDER_MARKERS = ("dev-only", "replace-with", "change-this", "changeme", "change-me", "placeholder", "example")
+
+
+def jwt_secret_is_weak(secret: str) -> bool:
+    lowered = secret.strip().lower()
+    if len(secret) < 64 or lowered in PLACEHOLDER_SECRETS:
+        return True
+    if any(marker in lowered for marker in _PLACEHOLDER_MARKERS):
+        return True
+    return len(set(secret)) < 10  # "aaaa..." or similar low-entropy values
+
+
+def _email_domain(value: str) -> str:
+    """Domain of a sender such as 'Twual <hello@twual.com>' or 'hello@twual.com'."""
+    address = value.strip()
+    if "<" in address and address.endswith(">"):
+        address = address[address.rindex("<") + 1 : -1]
+    return address.rsplit("@", 1)[-1].strip().lower() if "@" in address else ""
+
+
+def _domain_allowed(domain: str, allowed: str) -> bool:
+    candidates = {item.strip().lower().lstrip(".") for item in allowed.split(",") if item.strip()}
+    return bool(domain) and any(domain == item or domain.endswith(f".{item}") for item in candidates)
+
+
+def _is_https_url(value: str) -> bool:
+    parsed = urlsplit(value.strip())
+    return parsed.scheme == "https" and bool(parsed.hostname) and parsed.hostname not in {"localhost", "127.0.0.1"}
 
 
 def validate_production_config(settings: Settings | None = None) -> None:
@@ -100,35 +164,56 @@ def validate_production_config(settings: Settings | None = None) -> None:
     silently downgrading to local adapters in a production deployment.
     """
     current = settings or get_settings()
-    production = current.app_env.lower() == "production"
-    remote_mode = production or current.require_remote_databases
+    # A real database with an implicit APP_ENV is almost always a misconfigured deploy that
+    # would otherwise run with development behaviour (create_all, open CORS, dev tokens).
+    if not current.uses_sqlite and "app_env" not in current.model_fields_set:
+        raise RuntimeError("APP_ENV must be set explicitly when DATABASE_URL is not SQLite")
+    if current.expose_dev_tokens and not current.uses_sqlite:
+        raise RuntimeError("EXPOSE_DEV_TOKENS is only allowed with a SQLite DATABASE_URL")
+    if current.rate_limit_enabled and current.rate_limit_per_minute < 10:
+        raise RuntimeError("RATE_LIMIT_PER_MINUTE must be at least 10")
+    if current.google_client_id and not current.google_client_secret:
+        raise RuntimeError("GOOGLE_CLIENT_SECRET is required when GOOGLE_CLIENT_ID is set")
+    remote_mode = current.is_production or current.require_remote_databases
     if not remote_mode:
         return
     if not current.database_url.startswith(("postgres://", "postgresql://", "postgresql+asyncpg://")):
         raise RuntimeError("Production requires a Supabase/Postgres DATABASE_URL")
     if not current.mongodb_url:
         raise RuntimeError("Production requires MONGODB_URL")
-    if not current.redis_url or current.redis_url.startswith("redis://localhost"):
+    if not current.redis_url or current.redis_url.startswith(("redis://localhost", "redis://127.0.0.1")):
         raise RuntimeError("Production requires a managed REDIS_URL")
-    if len(current.jwt_secret) < 32 or current.jwt_secret.startswith("dev-only"):
-        raise RuntimeError("Production requires a random JWT_SECRET of at least 32 characters")
-    if (remote_mode or current.storage_required) and not all((current.storage_bucket, current.storage_access_key, current.storage_secret_key)):
+    if jwt_secret_is_weak(current.jwt_secret):
+        raise RuntimeError("Production requires a random JWT_SECRET of at least 64 characters (not a placeholder)")
+    if not _is_https_url(current.frontend_url):
+        raise RuntimeError("Production requires an https FRONTEND_URL")
+    if not _is_https_url(current.public_api_url):
+        raise RuntimeError("Production requires an https PUBLIC_API_URL")
+    if not all((current.storage_bucket, current.storage_access_key, current.storage_secret_key)):
         raise RuntimeError("Production requires private object-storage credentials")
-    if remote_mode and not current.resend_api_key:
+    if not current.resend_api_key:
         raise RuntimeError("Production requires RESEND_API_KEY for transactional email")
-    if remote_mode and not current.paystack_secret_key:
+    for name in ("resend_from_email", "resend_notifications_from_email"):
+        if not _domain_allowed(_email_domain(getattr(current, name)), current.resend_allowed_domains):
+            raise RuntimeError(f"{name.upper()} must send from {current.resend_allowed_domains} (or set RESEND_ALLOWED_DOMAINS)")
+    if not current.paystack_secret_key:
         raise RuntimeError("Production requires PAYSTACK_SECRET_KEY for billing webhooks")
-    if remote_mode and not current.clamav_host:
+    if not (current.paystack_pro_plan_code or current.paystack_plus_plan_code):
+        raise RuntimeError("Production requires PAYSTACK_PRO_PLAN_CODE for the Twual Pro plan")
+    if current.metrics_enabled and not current.metrics_token:
+        raise RuntimeError("Production requires METRICS_TOKEN when METRICS_ENABLED is true")
+    if not current.clamav_host:
         raise RuntimeError("Production requires CLAMAV_HOST for upload malware scanning")
-    if remote_mode and current.backups_required and not current.backup_manifest_key:
+    if current.backups_required and not current.backup_manifest_key:
         raise RuntimeError("Production requires BACKUP_MANIFEST_KEY when backup verification is enabled")
-    if current.rate_limit_enabled and current.rate_limit_per_minute < 10:
-        raise RuntimeError("RATE_LIMIT_PER_MINUTE must be at least 10")
 
 
 def configured_cors_origins(settings: Settings | None = None) -> list[str]:
     current = settings or get_settings()
-    # Keep the two local Vite origins available for development; production
-    # deployments should set FRONTEND_URL/CORS_ORIGINS explicitly.
-    values = [current.frontend_url, "http://127.0.0.1:5173", "http://127.0.0.1:5174", *(item.strip() for item in current.cors_origins.split(","))]
-    return list(dict.fromkeys(item for item in values if item))
+    values = [current.frontend_url, *(item.strip() for item in current.cors_origins.split(","))]
+    if current.is_development:
+        # Local Vite origins are only ever allowed in development.
+        values += ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:5174", "http://127.0.0.1:5174"]
+    elif current.is_production:
+        values = [item for item in values if item.startswith("https://")]
+    return list(dict.fromkeys(item.rstrip("/") for item in values if item))

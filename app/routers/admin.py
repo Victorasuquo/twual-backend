@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timezone
 
 from fastapi import (
@@ -14,7 +15,13 @@ from ..billing import apply_provider_event
 from ..config import get_settings
 from ..db import get_db
 from ..dependencies import admin_user
-from ..ingestion import content_hash, extract_opportunity, fetch_source, persist_raw_snapshot
+from ..ingestion import (
+    SourceFetchError,
+    content_hash,
+    extract_opportunity,
+    fetch_source,
+    persist_raw_snapshot,
+)
 from ..models import (
     AuditLog,
     BillingCheckoutSession,
@@ -59,6 +66,7 @@ from .common import (
 )
 from .health import health
 
+logger = logging.getLogger("twual.admin")
 router = APIRouter()
 
 
@@ -144,8 +152,12 @@ async def run_ingestion(source_id: str, user: User = Depends(admin_user), db: As
         raise HTTPException(status_code=404, detail="Ingestion source not found")
     try:
         body, content_type = await fetch_source(source.source_url)
+    except SourceFetchError as exc:
+        logger.warning("ingestion fetch failed for source %s: %s", source.id, exc)
+        raise HTTPException(status_code=502, detail="Source fetch failed. Check that the URL is public and reachable.") from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Source fetch failed: {exc}") from exc
+        logger.exception("ingestion fetch failed for source %s", source.id)
+        raise HTTPException(status_code=502, detail="Source fetch failed") from exc
     digest = content_hash(body)
     duplicate = await db.scalar(select(IngestionCandidate).where(IngestionCandidate.content_hash == digest))
     if duplicate:
@@ -232,7 +244,8 @@ async def sync_public_opportunity_sheet(user: User = Depends(admin_user), db: As
         run.error_message = str(exc)[:1000]
         run.completed_at = datetime.now(timezone.utc)
         await db.commit()
-        raise HTTPException(status_code=502, detail=f"Could not synchronise the public opportunity sheet: {exc}") from exc
+        logger.warning("sheet sync failed: %s", exc)
+        raise HTTPException(status_code=502, detail="Could not synchronise the public opportunity sheet") from exc
 
     # The raw row snapshot is retained in the run record. When MongoDB is
     # configured, the same CSV can also be archived by the ingestion layer.

@@ -17,14 +17,10 @@ from .routes import router
 async def lifespan(_: FastAPI):
     settings = get_settings()
     validate_production_config(settings)
-    if settings.require_remote_databases or settings.app_env == "production":
-        if not settings.database_url.startswith(("postgres://", "postgresql://", "postgresql+asyncpg://")):
-            raise RuntimeError("Production requires a Supabase/Postgres DATABASE_URL")
-        if not settings.mongodb_url:
-            raise RuntimeError("Production requires MONGODB_URL")
+    if settings.require_remote_databases or settings.is_production:
         if not await database_ready() or not await mongo_ready() or not await redis_ready():
             raise RuntimeError("Configured remote databases are not reachable")
-    elif settings.app_env == "development":
+    elif settings.is_development:
         await init_db()
     try:
         yield
@@ -35,7 +31,9 @@ async def lifespan(_: FastAPI):
 
 settings = get_settings()
 configure_error_tracking()
-app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
+# Interactive docs and the schema are development aids; production does not publish them.
+_docs = {"docs_url": None, "redoc_url": None, "openapi_url": None} if settings.is_production else {}
+app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan, **_docs)
 logging.basicConfig(level=getattr(logging, settings.log_level.upper(), logging.INFO), format="%(message)s")
 app.add_middleware(RequestContextMiddleware)
 app.add_middleware(RedisRateLimitMiddleware)

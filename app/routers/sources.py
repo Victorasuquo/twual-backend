@@ -13,7 +13,6 @@ from fastapi import (
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..config import get_settings
 from ..db import get_db
 from ..dependencies import current_user
 from ..malware import scan_upload
@@ -41,6 +40,7 @@ from ..schemas import (
     OrganisationInviteCreate,
     SourceOpportunityUpdate,
 )
+from ..security import dev_tokens_exposed
 from ..storage import store_private_object
 from .common import (
     FREE_EMAIL_DOMAINS,
@@ -122,7 +122,7 @@ async def invite_source_member(source_id: str, payload: OrganisationInviteCreate
         delivery.error = str(exc)
     db.add(delivery)
     await db.commit()
-    return {"id": invitation.id, "status": "pending", "invite_token": token if get_settings().app_env == "development" else ""}
+    return {"id": invitation.id, "status": "pending", "invite_token": token if dev_tokens_exposed() else ""}
 
 
 @router.get("/sources/{source_id}/members")
