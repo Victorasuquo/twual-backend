@@ -1,0 +1,567 @@
+from datetime import datetime, timezone
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Query,
+)
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ..backups import backup_manifest_status
+from ..billing import apply_provider_event
+from ..config import get_settings
+from ..db import get_db
+from ..dependencies import admin_user
+from ..ingestion import content_hash, extract_opportunity, fetch_source, persist_raw_snapshot
+from ..models import (
+    AuditLog,
+    BillingCheckoutSession,
+    BillingPayment,
+    Entitlement,
+    IngestionCandidate,
+    IngestionSource,
+    Opportunity,
+    OpportunityEvent,
+    OpportunityStatus,
+    Organisation,
+    OrganisationVerification,
+    PaymentEvent,
+    SheetSyncRow,
+    SheetSyncRun,
+    Subscription,
+    TrustReport,
+    TwualOpenSeat,
+    User,
+)
+from ..providers import PaystackProvider
+from ..schemas import (
+    BillingAdminHealthResponse,
+    IngestionCandidateResponse,
+    IngestionSourceCreate,
+    OpportunityResponse,
+    SheetSyncConfigResponse,
+    SheetSyncRunDetailResponse,
+    SheetSyncRunResponse,
+    TrustReportResponse,
+    TwualOpenAllocateRequest,
+    TwualOpenSeatCreate,
+)
+from ..sheet_sync import candidate_fields, fetch_public_csv, parse_csv, public_csv_url
+from ..storage import uses_remote_storage
+from .common import (
+    is_expired,
+    opportunity_payload,
+    publish_ingestion_candidate,
+    sheet_sync_row_payload,
+    sheet_sync_run_payload,
+)
+from .health import health
+
+router = APIRouter()
+
+
+@router.post("/admin/sources/{source_id}/verify")
+async def verify_source(source_id: str, payload: dict[str, str], user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    source = await db.get(Organisation, source_id)
+    case = await db.scalar(select(OrganisationVerification).where(OrganisationVerification.organisation_id == source_id, OrganisationVerification.status == "pending").order_by(OrganisationVerification.created_at.desc()))
+    if not source or not case:
+        raise HTTPException(status_code=404, detail="Pending verification case not found")
+    decision = payload.get("decision", "approve")
+    if decision not in {"approve", "reject"}:
+        raise HTTPException(status_code=422, detail="Decision must be approve or reject")
+    case.status = "approved" if decision == "approve" else "rejected"
+    case.reviewer_id = user.id
+    case.decision_notes = payload.get("notes")
+    case.reviewed_at = datetime.now(timezone.utc)
+    if decision == "approve":
+        source.verified = True
+        source.verification_tier = payload.get("tier", case.requested_tier)
+    db.add(AuditLog(actor_id=user.id, action=f"source_verification.{case.status}", entity_type="organisation", entity_id=source.id, metadata_json={"tier": source.verification_tier}))
+    await db.commit()
+    return {"organisation_id": source.id, "status": case.status, "verification_tier": source.verification_tier}
+
+
+@router.get("/admin/source-verifications")
+async def source_verifications(_: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> list[dict]:
+    rows = await db.execute(select(OrganisationVerification, Organisation).join(Organisation, Organisation.id == OrganisationVerification.organisation_id).where(OrganisationVerification.status == "pending").order_by(OrganisationVerification.created_at.asc()))
+    return [{"id": case.id, "organisation_id": source.id, "organisation_name": source.name, "requested_tier": case.requested_tier, "status": case.status} for case, source in rows.all()]
+
+
+@router.post("/admin/twual-open/seats", status_code=201)
+async def create_twual_open_seats(payload: TwualOpenSeatCreate, _: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict[str, str | int]:
+    seats = TwualOpenSeat(sponsor=payload.sponsor, total_seats=payload.total_seats)
+    db.add(seats)
+    await db.commit()
+    return {"id": seats.id, "sponsor": seats.sponsor, "total_seats": seats.total_seats, "allocated_seats": seats.allocated_seats}
+
+
+@router.post("/admin/twual-open/seats/{seat_id}/allocate")
+async def allocate_twual_open_seat(seat_id: str, payload: TwualOpenAllocateRequest, _: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict[str, str | int]:
+    seats = await db.get(TwualOpenSeat, seat_id)
+    user = await db.get(User, payload.user_id)
+    if not seats or seats.status != "active":
+        raise HTTPException(status_code=404, detail="Active seat pool not found")
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    if seats.allocated_seats >= seats.total_seats:
+        raise HTTPException(status_code=409, detail="No sponsored seats remain")
+    entitlement = await db.scalar(select(Entitlement).where(Entitlement.user_id == user.id, Entitlement.code == "twual_open", Entitlement.status == "active"))
+    if not entitlement:
+        db.add(Entitlement(user_id=user.id, code="twual_open", source=seats.sponsor, status="active"))
+        seats.allocated_seats += 1
+    await db.commit()
+    return {"status": "allocated", "seat_pool_id": seats.id, "allocated_seats": seats.allocated_seats}
+
+
+@router.get("/admin/twual-open/seats")
+async def list_twual_open_seats(_: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> list[dict]:
+    result = await db.scalars(select(TwualOpenSeat).order_by(TwualOpenSeat.created_at.desc()))
+    return [{"id": item.id, "sponsor": item.sponsor, "total_seats": item.total_seats, "allocated_seats": item.allocated_seats, "status": item.status} for item in result.all()]
+
+
+@router.get("/admin/reviews")
+async def reviews(_: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> list[OpportunityResponse]:
+    result = await db.scalars(select(Opportunity).where(Opportunity.status == OpportunityStatus.PENDING_REVIEW).order_by(Opportunity.created_at.asc()))
+    return [opportunity_payload(item) for item in result.all()]
+
+
+@router.post("/admin/ingestion/sources", status_code=201)
+async def create_ingestion_source(payload: IngestionSourceCreate, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    source = IngestionSource(name=payload.name, source_url=str(payload.source_url), source_type=payload.source_type)
+    db.add(source)
+    await db.flush()
+    db.add(AuditLog(actor_id=user.id, action="ingestion_source.created", entity_type="ingestion_source", entity_id=source.id))
+    await db.commit()
+    return {"id": source.id, "status": "active"}
+
+
+@router.post("/admin/ingestion/sources/{source_id}/run", response_model=IngestionCandidateResponse, status_code=201)
+async def run_ingestion(source_id: str, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> IngestionCandidateResponse:
+    source = await db.get(IngestionSource, source_id)
+    if not source or not source.active:
+        raise HTTPException(status_code=404, detail="Ingestion source not found")
+    try:
+        body, content_type = await fetch_source(source.source_url)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Source fetch failed: {exc}") from exc
+    digest = content_hash(body)
+    duplicate = await db.scalar(select(IngestionCandidate).where(IngestionCandidate.content_hash == digest))
+    if duplicate:
+        raise HTTPException(status_code=409, detail="This source content has already been ingested")
+    extracted = extract_opportunity(source.source_url, body, content_type)
+    snapshot_ref = await persist_raw_snapshot(source.source_url, body, content_type)
+    candidate = IngestionCandidate(
+        source_id=source.id,
+        source_url=source.source_url,
+        content_hash=digest,
+        title=extracted.title,
+        summary=extracted.summary,
+        category=extracted.category,
+        location=extracted.location,
+        application_url=extracted.application_url,
+        deadline=extracted.deadline,
+        benefits=extracted.benefits,
+        eligibility=extracted.eligibility,
+        extraction=extracted.extraction,
+        confidence=extracted.confidence,
+        raw_snapshot_ref=snapshot_ref,
+    )
+    db.add(candidate)
+    await db.flush()
+    source.last_fetched_at = datetime.now(timezone.utc)
+    db.add(AuditLog(actor_id=user.id, action="ingestion_candidate.created", entity_type="ingestion_candidate", entity_id=candidate.id, metadata_json={"source_id": source.id, "content_hash": digest}))
+    await db.commit()
+    await db.refresh(candidate)
+    return IngestionCandidateResponse.model_validate(candidate)
+
+
+@router.get("/admin/ingestion/candidates", response_model=list[IngestionCandidateResponse])
+async def ingestion_candidates(_: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> list[IngestionCandidateResponse]:
+    result = await db.scalars(select(IngestionCandidate).where(IngestionCandidate.status == "pending_review").order_by(IngestionCandidate.fetched_at.asc()))
+    return [IngestionCandidateResponse.model_validate(item) for item in result.all()]
+
+
+@router.get("/admin/sheet-sync/config", response_model=SheetSyncConfigResponse)
+async def sheet_sync_config(_: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> SheetSyncConfigResponse:
+    settings = get_settings()
+    latest = await db.scalar(select(SheetSyncRun).order_by(SheetSyncRun.started_at.desc()))
+    return SheetSyncConfigResponse(
+        enabled=settings.google_sheets_sync_enabled,
+        spreadsheet_id=settings.google_sheets_spreadsheet_id,
+        source_url=settings.google_sheets_source_url,
+        sheet_name=settings.google_sheets_opportunities_tab,
+        last_synced_at=latest.completed_at if latest and latest.status == "completed" else None,
+    )
+
+
+@router.get("/admin/sheet-sync/runs", response_model=list[SheetSyncRunResponse])
+async def sheet_sync_runs(_: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> list[SheetSyncRunResponse]:
+    result = await db.scalars(select(SheetSyncRun).order_by(SheetSyncRun.started_at.desc()).limit(20))
+    return [sheet_sync_run_payload(run) for run in result.all()]
+
+
+@router.get("/admin/sheet-sync/runs/{run_id}", response_model=SheetSyncRunDetailResponse)
+async def sheet_sync_run_detail(run_id: str, _: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> SheetSyncRunDetailResponse:
+    run = await db.get(SheetSyncRun, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Sheet sync run not found")
+    rows = await db.scalars(select(SheetSyncRow).where(SheetSyncRow.run_id == run_id).order_by(SheetSyncRow.row_number.asc()))
+    return SheetSyncRunDetailResponse(**sheet_sync_run_payload(run).model_dump(), rows=[sheet_sync_row_payload(row) for row in rows.all()])
+
+
+@router.post("/admin/sheet-sync/sync", response_model=SheetSyncRunDetailResponse, status_code=201)
+async def sync_public_opportunity_sheet(user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> SheetSyncRunDetailResponse:
+    settings = get_settings()
+    if not settings.google_sheets_sync_enabled:
+        raise HTTPException(status_code=409, detail="Google Sheet synchronisation is disabled")
+    run = SheetSyncRun(
+        spreadsheet_id=settings.google_sheets_spreadsheet_id,
+        source_url=settings.google_sheets_source_url,
+        sheet_name=settings.google_sheets_opportunities_tab,
+        created_by=user.id,
+    )
+    db.add(run)
+    await db.flush()
+    try:
+        content = await fetch_public_csv(settings)
+        parsed_rows = parse_csv(content)
+    except Exception as exc:
+        run.status = "failed"
+        run.error_message = str(exc)[:1000]
+        run.completed_at = datetime.now(timezone.utc)
+        await db.commit()
+        raise HTTPException(status_code=502, detail=f"Could not synchronise the public opportunity sheet: {exc}") from exc
+
+    # The raw row snapshot is retained in the run record. When MongoDB is
+    # configured, the same CSV can also be archived by the ingestion layer.
+    raw_snapshot_ref = f"sheet://{run.id}/{settings.google_sheets_opportunities_tab}"
+    if settings.mongodb_url:
+        try:
+            raw_snapshot_ref = await persist_raw_snapshot(public_csv_url(settings), content, "text/csv")
+        except Exception as exc:  # noqa: BLE001 - keep admin preview usable while surfacing the warning
+            run.error_message = f"Mongo raw snapshot unavailable: {exc}"[:1000]
+
+    source = await db.scalar(select(IngestionSource).where(IngestionSource.source_url == settings.google_sheets_source_url))
+    if not source:
+        source = IngestionSource(name="Twual Opportunity Feed", source_url=settings.google_sheets_source_url, source_type="google_sheet")
+        db.add(source)
+        await db.flush()
+    source.last_fetched_at = datetime.now(timezone.utc)
+
+    seen_keys: set[str] = set()
+    created_candidate_count = 0
+    duplicate_count = 0
+    for parsed in parsed_rows:
+        row_status = "pending_review"
+        row_warnings = list(parsed.warnings)
+        candidate_id: str | None = None
+        if parsed.errors:
+            row_status = "rejected"
+        elif parsed.dedupe_key in seen_keys:
+            row_status = "duplicate"
+            row_warnings.append("Duplicate key appears more than once in this sheet sync")
+            duplicate_count += 1
+        else:
+            previous = await db.scalar(
+                select(SheetSyncRow)
+                .join(SheetSyncRun, SheetSyncRun.id == SheetSyncRow.run_id)
+                .where(
+                    SheetSyncRun.spreadsheet_id == settings.google_sheets_spreadsheet_id,
+                    SheetSyncRow.dedupe_key == parsed.dedupe_key,
+                )
+                .order_by(SheetSyncRow.created_at.desc())
+            )
+            if previous and previous.content_hash == parsed.content_hash and previous.status in {"pending_review", "published", "rejected", "duplicate"}:
+                row_status = "duplicate"
+                row_warnings.append("Already imported with the same content hash")
+                duplicate_count += 1
+            else:
+                fields = candidate_fields(parsed, raw_snapshot_ref)
+                candidate = IngestionCandidate(
+                    source_id=source.id,
+                    source_url=fields["source_url"],
+                    content_hash=parsed.content_hash,
+                    title=fields["title"],
+                    summary=fields["summary"],
+                    category=fields["category"],
+                    location=fields["location"],
+                    application_url=fields["application_url"],
+                    deadline=fields["deadline"],
+                    benefits=fields["benefits"],
+                    eligibility=fields["eligibility"],
+                    extraction=fields["extraction"],
+                    confidence=fields["confidence"],
+                    raw_snapshot_ref=raw_snapshot_ref,
+                )
+                db.add(candidate)
+                await db.flush()
+                candidate_id = candidate.id
+                created_candidate_count += 1
+            seen_keys.add(parsed.dedupe_key)
+        db.add(SheetSyncRow(
+            run_id=run.id,
+            row_number=parsed.row_number,
+            sheet_record_id=parsed.normalized.get("record_id"),
+            dedupe_key=parsed.dedupe_key,
+            content_hash=parsed.content_hash,
+            title=parsed.normalized.get("title", ""),
+            provider=parsed.normalized.get("provider", ""),
+            status=row_status,
+            candidate_id=candidate_id,
+            image_url=parsed.normalized.get("image_url"),
+            raw_data=parsed.raw,
+            normalized_data=parsed.normalized,
+            validation_errors=parsed.errors,
+            warnings=row_warnings,
+        ))
+
+    run.total_rows = len(parsed_rows)
+    run.candidate_rows = created_candidate_count
+    run.rejected_rows = sum(1 for row in parsed_rows if row.errors)
+    run.warning_rows = sum(1 for row in parsed_rows if row.warnings)
+    run.duplicate_rows = duplicate_count
+    run.status = "completed"
+    run.completed_at = datetime.now(timezone.utc)
+    db.add(AuditLog(actor_id=user.id, action="sheet_sync.completed", entity_type="sheet_sync_run", entity_id=run.id, metadata_json={"rows": run.total_rows, "candidates": run.candidate_rows, "rejected": run.rejected_rows, "duplicates": run.duplicate_rows}))
+    await db.commit()
+    rows = await db.scalars(select(SheetSyncRow).where(SheetSyncRow.run_id == run.id).order_by(SheetSyncRow.row_number.asc()))
+    return SheetSyncRunDetailResponse(**sheet_sync_run_payload(run).model_dump(), rows=[sheet_sync_row_payload(row) for row in rows.all()])
+
+
+@router.post("/admin/sheet-sync/rows/{row_id}/publish", response_model=OpportunityResponse)
+async def publish_sheet_sync_row(row_id: str, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> OpportunityResponse:
+    row = await db.get(SheetSyncRow, row_id)
+    if not row or not row.candidate_id:
+        raise HTTPException(status_code=404, detail="Publishable sheet row not found")
+    if row.status != "pending_review":
+        raise HTTPException(status_code=409, detail=f"This row is already {row.status}")
+    candidate = await db.get(IngestionCandidate, row.candidate_id)
+    if not candidate or candidate.status != "pending_review":
+        raise HTTPException(status_code=409, detail="This row no longer has a pending candidate")
+    item = await publish_ingestion_candidate(candidate, user, db)
+    row.status = "published"
+    await db.commit()
+    await db.refresh(item)
+    return opportunity_payload(item)
+
+
+@router.post("/admin/sheet-sync/rows/{row_id}/reject")
+async def reject_sheet_sync_row(row_id: str, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    row = await db.get(SheetSyncRow, row_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Sheet row not found")
+    if row.candidate_id:
+        candidate = await db.get(IngestionCandidate, row.candidate_id)
+        if candidate:
+            candidate.status = "rejected"
+    row.status = "rejected"
+    db.add(AuditLog(actor_id=user.id, action="sheet_sync.row_rejected", entity_type="sheet_sync_row", entity_id=row.id))
+    await db.commit()
+    return {"status": "rejected", "row_id": row.id}
+
+
+@router.post("/admin/sheet-sync/runs/{run_id}/publish-all")
+async def publish_all_sheet_sync_rows(run_id: str, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict[str, int | str]:
+    run = await db.get(SheetSyncRun, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Sheet sync run not found")
+    rows = list((await db.scalars(select(SheetSyncRow).where(SheetSyncRow.run_id == run_id, SheetSyncRow.status == "pending_review"))).all())
+    published = 0
+    rejected = 0
+    duplicates = 0
+    for row in rows:
+        candidate = await db.get(IngestionCandidate, row.candidate_id) if row.candidate_id else None
+        if not candidate or candidate.status != "pending_review":
+            row.status = "rejected"
+            rejected += 1
+            continue
+        try:
+            await publish_ingestion_candidate(candidate, user, db)
+            row.status = "published"
+            published += 1
+        except HTTPException as exc:
+            if exc.status_code == 409:
+                row.status = "duplicate"
+                duplicates += 1
+            else:
+                row.status = "rejected"
+                row.validation_errors = [*(row.validation_errors or []), str(exc.detail)]
+                rejected += 1
+    db.add(AuditLog(actor_id=user.id, action="sheet_sync.publish_all", entity_type="sheet_sync_run", entity_id=run.id, metadata_json={"published": published, "rejected": rejected, "duplicates": duplicates}))
+    await db.commit()
+    return {"status": "completed", "published": published, "rejected": rejected, "duplicates": duplicates}
+
+
+@router.post("/admin/ingestion/candidates/{candidate_id}/approve", response_model=OpportunityResponse)
+async def approve_candidate(candidate_id: str, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> OpportunityResponse:
+    candidate = await db.get(IngestionCandidate, candidate_id)
+    if not candidate or candidate.status != "pending_review":
+        raise HTTPException(status_code=404, detail="Pending ingestion candidate not found")
+    item = await publish_ingestion_candidate(candidate, user, db)
+    await db.commit()
+    await db.refresh(item)
+    return opportunity_payload(item)
+
+
+@router.post("/admin/ingestion/candidates/{candidate_id}/reject")
+async def reject_candidate(candidate_id: str, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    candidate = await db.get(IngestionCandidate, candidate_id)
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Ingestion candidate not found")
+    candidate.status = "rejected"
+    db.add(AuditLog(actor_id=user.id, action="ingestion_candidate.rejected", entity_type="ingestion_candidate", entity_id=candidate.id))
+    await db.commit()
+    return {"status": "rejected", "candidate_id": candidate.id}
+
+
+@router.post("/admin/opportunities/{opportunity_id}/approve", response_model=OpportunityResponse)
+async def approve(opportunity_id: str, _: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> OpportunityResponse:
+    item = await db.get(Opportunity, opportunity_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Opportunity not found")
+    if item.deadline and is_expired(item.deadline):
+        raise HTTPException(status_code=422, detail="Expired opportunities cannot be published")
+    if item.organisation_id:
+        source = await db.get(Organisation, item.organisation_id)
+        if not source or not source.verified:
+            raise HTTPException(status_code=403, detail="Organisation verification is required before publication")
+    item.status = OpportunityStatus.PUBLISHED
+    item.verification_label = "Reviewed Source"
+    await db.commit()
+    await db.refresh(item)
+    return opportunity_payload(item)
+
+
+@router.get("/admin/reports", response_model=list[TrustReportResponse])
+async def trust_reports(_: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> list[TrustReportResponse]:
+    result = await db.scalars(select(TrustReport).where(TrustReport.status == "open").order_by(TrustReport.created_at.asc()))
+    return [TrustReportResponse.model_validate(item) for item in result.all()]
+
+
+@router.post("/admin/reports/{report_id}/resolve", response_model=TrustReportResponse)
+async def resolve_report(report_id: str, payload: dict[str, str], user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> TrustReportResponse:
+    report = await db.get(TrustReport, report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="Trust report not found")
+    resolution = payload.get("resolution", "reviewed")
+    report.status = "resolved"
+    report.resolution = resolution
+    report.resolved_at = datetime.now(timezone.utc)
+    if resolution in {"remove", "pause"}:
+        opportunity = await db.get(Opportunity, report.opportunity_id)
+        if opportunity:
+            opportunity.status = OpportunityStatus.REJECTED if resolution == "remove" else OpportunityStatus.PAUSED
+    db.add(AuditLog(actor_id=user.id, action="trust_report.resolved", entity_type="trust_report", entity_id=report.id, metadata_json={"resolution": resolution}))
+    await db.commit()
+    await db.refresh(report)
+    return TrustReportResponse.model_validate(report)
+
+
+@router.post("/admin/opportunities/expire")
+async def expire_opportunities(_: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict[str, int]:
+    result = await db.scalars(select(Opportunity).where(Opportunity.status == OpportunityStatus.PUBLISHED))
+    expired = 0
+    for item in result.all():
+        if item.deadline and is_expired(item.deadline):
+            item.status = OpportunityStatus.EXPIRED
+            expired += 1
+    await db.commit()
+    return {"expired": expired}
+
+
+@router.get("/admin/audit")
+async def audit_logs(_: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> list[dict]:
+    result = await db.scalars(select(AuditLog).order_by(AuditLog.created_at.desc()).limit(100))
+    return [
+        {"id": item.id, "actor_id": item.actor_id, "action": item.action, "entity_type": item.entity_type, "entity_id": item.entity_id, "metadata": item.metadata_json, "created_at": item.created_at}
+        for item in result.all()
+    ]
+
+
+@router.get("/admin/operations")
+async def operations_status(_: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict:
+    service_health = await health()
+    settings = get_settings()
+    received = await db.scalar(select(PaymentEvent).order_by(PaymentEvent.created_at.desc()))
+    processed = await db.scalar(select(PaymentEvent).where(PaymentEvent.processed.is_(True)).order_by(PaymentEvent.created_at.desc()))
+    pending_payments = await db.scalar(select(func.count(BillingCheckoutSession.id)).where(BillingCheckoutSession.status == "pending")) or 0
+    failed_payments = await db.scalar(select(func.count(BillingPayment.id)).where(BillingPayment.status == "failed")) or 0
+    duplicate_events = await db.scalar(select(func.count(PaymentEvent.id)).where(PaymentEvent.provider_event_id.like("duplicate:%"))) or 0
+    failed_webhooks = await db.scalar(select(func.count(PaymentEvent.id)).where(PaymentEvent.processed.is_(False))) or 0
+    state_rows = await db.execute(select(Subscription.status, func.count(Subscription.id)).group_by(Subscription.status))
+    return {
+        "services": service_health,
+        "backup": await backup_manifest_status(),
+        "configuration": {
+            "storage": uses_remote_storage(),
+            "malware_scanning": bool(settings.clamav_host),
+            "error_tracking": bool(settings.error_tracking_dsn),
+            "metrics": settings.metrics_enabled,
+            "rate_limiting": settings.rate_limit_enabled,
+            "retention": {"email_delivery_days": settings.retention_email_delivery_days, "snapshot_days": settings.retention_snapshot_days},
+        },
+        "billing": {
+            "configured": bool(settings.paystack_secret_key),
+            "environment": "live" if settings.paystack_secret_key.startswith("sk_live") else "test" if settings.paystack_secret_key else "not_configured",
+            "plan_code_configured": bool(settings.paystack_plus_plan_code),
+            "webhook_url_configured": bool(settings.paystack_webhook_url),
+            "last_received_webhook": received.created_at if received else None,
+            "last_processed_webhook": processed.created_at if processed else None,
+            "failed_webhook_count": failed_webhooks,
+            "duplicate_event_count": duplicate_events,
+            "pending_payment_count": pending_payments,
+            "failed_payment_count": failed_payments,
+            "subscription_states": {status: count for status, count in state_rows.all()},
+        },
+    }
+
+
+@router.get("/admin/billing/health", response_model=BillingAdminHealthResponse)
+async def billing_admin_health(_: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> BillingAdminHealthResponse:
+    payload = (await operations_status(_, db)).get("billing", {})
+    return BillingAdminHealthResponse(**payload)
+
+
+@router.get("/admin/billing/events")
+async def billing_admin_events(reference: str | None = Query(default=None), _: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> list[dict]:
+    query = select(PaymentEvent).order_by(PaymentEvent.created_at.desc()).limit(100)
+    if reference:
+        query = query.where(PaymentEvent.payload["data"]["reference"].as_string() == reference)
+    events = await db.scalars(query)
+    return [{"id": event.id, "provider_event_id": event.provider_event_id, "event_type": event.event_type, "processed": event.processed, "created_at": event.created_at} for event in events.all()]
+
+
+@router.post("/admin/billing/reconcile/{reference}")
+async def billing_admin_reconcile(reference: str, user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict[str, str | bool | None]:
+    checkout = await db.scalar(select(BillingCheckoutSession).where(BillingCheckoutSession.reference == reference))
+    if not checkout:
+        raise HTTPException(status_code=404, detail="Checkout reference not found")
+    try:
+        result = await PaystackProvider().verify_transaction(reference)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Paystack verification is temporarily unavailable") from exc
+    provider_id = f"admin-verification:{reference}:{result.get('id') or result.get('status', 'unknown')}"
+    event = await db.scalar(select(PaymentEvent).where(PaymentEvent.provider_event_id == provider_id))
+    if not event:
+        event_name = "charge.success" if str(result.get("status", "")).lower() == "success" else "charge.failed"
+        event = PaymentEvent(provider_event_id=provider_id, event_type=event_name, payload={"event": event_name, "data": result}, processed=True)
+        db.add(event)
+        await apply_provider_event(db, event_name, event.payload)
+    db.add(AuditLog(actor_id=user.id, action="billing.reconcile", entity_type="billing_checkout_session", entity_id=checkout.id, metadata_json={"reference": reference, "provider_status": result.get("status")}))
+    await db.commit()
+    return {"reference": reference, "provider_status": str(result.get("status", "unknown")), "processed": True}
+
+
+@router.get("/admin/analytics/overview")
+async def analytics_overview(_: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict:
+    status_rows = await db.execute(select(Opportunity.status, func.count(Opportunity.id)).group_by(Opportunity.status))
+    event_rows = await db.execute(select(OpportunityEvent.event_type, func.count(OpportunityEvent.id)).group_by(OpportunityEvent.event_type))
+    counts = {
+        "users": await db.scalar(select(func.count(User.id))) or 0,
+        "organisations": await db.scalar(select(func.count(Organisation.id))) or 0,
+        "open_reports": await db.scalar(select(func.count(TrustReport.id)).where(TrustReport.status == "open")) or 0,
+        "pending_candidates": await db.scalar(select(func.count(IngestionCandidate.id)).where(IngestionCandidate.status == "pending_review")) or 0,
+    }
+    return {"counts": counts, "opportunities_by_status": {status: count for status, count in status_rows.all()}, "events_by_type": {event_type: count for event_type, count in event_rows.all()}}
