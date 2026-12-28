@@ -70,6 +70,7 @@ celery_app.conf.update(
         "expire-opportunities-hourly": {"task": "app.worker.expire_opportunities", "schedule": crontab(minute=5)},
         "enforce-retention-daily": {"task": "app.worker.enforce_retention", "schedule": crontab(hour=2, minute=0)},
         "refresh-site-metrics-daily": {"task": "app.worker.refresh_site_metrics", "schedule": crontab(hour=3, minute=0)},
+        "reprocess-billing-events": {"task": "app.worker.reprocess_billing_events", "schedule": crontab(minute="*/10")},
         "run-ingestion-daily": {"task": "app.worker.run_ingestion", "schedule": crontab(hour=4, minute=0)},
         "weekly-digest-monday": {"task": "app.worker.send_weekly_digest", "schedule": crontab(hour=7, minute=0, day_of_week="mon")},
         "quota-reset-nudge-daily": {"task": "app.worker.send_quota_reset_nudges", "schedule": crontab(hour=7, minute=30)},
@@ -160,6 +161,11 @@ def enforce_retention() -> str:
 @celery_app.task(name="app.worker.refresh_site_metrics")
 def refresh_site_metrics() -> str:
     return _run("refresh_site_metrics", _refresh_site_metrics)
+
+
+@celery_app.task(name="app.worker.reprocess_billing_events")
+def reprocess_billing_events() -> str:
+    return _run("reprocess_billing_events", _reprocess_billing_events)
 
 
 @celery_app.task(name="app.worker.notify_deadlines")
@@ -277,6 +283,17 @@ async def _refresh_site_metrics(sessions: SessionFactory) -> str:
         result = await refresh(db)
         await db.commit()
     return f"site metrics refreshed: {result}"
+
+
+async def _reprocess_billing_events(sessions: SessionFactory) -> str:
+    """Retry Paystack webhook events whose background processing failed or never ran."""
+    from .billing import reprocess_unprocessed_events
+
+    async with sessions() as db:
+        result = await reprocess_unprocessed_events(db)
+        await db.commit()
+    summary = f"billing events reprocessed: {result['processed']} processed, {result['failed']} failed"
+    return _finish("reprocess_billing_events", summary, result["failed"])
 
 
 async def _notify_deadlines(sessions: SessionFactory, now: datetime | None = None) -> str:
