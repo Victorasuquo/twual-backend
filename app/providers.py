@@ -16,13 +16,15 @@ def verify_paystack_signature(payload: bytes, signature: str | None) -> bool:
 
 
 async def initialize_paystack_transaction(email: str, user_id: str, plan_code: str | None = None) -> dict:
+    """Start a Twual Pro checkout. Prefer billing_checkout in routers/billing.py, which also
+    records the BillingCheckoutSession that the webhook needs to grant Pro."""
     settings = get_settings()
     return await PaystackProvider().initialize_transaction(
         email=email,
-        amount=settings.paystack_plus_amount,
+        amount=settings.paystack_pro_amount,
         currency=settings.paystack_currency,
-        plan_code=plan_code or settings.paystack_plus_plan_code,
-        metadata={"user_id": user_id, "product": "twual_plus"},
+        plan_code=plan_code or settings.paystack_pro_plan_code or settings.paystack_plus_plan_code or None,
+        metadata={"user_id": user_id, "product": "twual_pro"},
         callback_url=settings.paystack_callback_url or f"{settings.frontend_url.rstrip('/')}/app/billing/result",
     )
 
@@ -78,25 +80,6 @@ class PaystackProvider:
 
     async def fetch_webhook_event(self, reference: str) -> dict:
         return await self.verify_transaction(reference)
-
-
-async def initialize_paystack_transaction_legacy(email: str, user_id: str, plan_code: str | None = None) -> dict:
-    settings = get_settings()
-    if not settings.paystack_secret_key:
-        raise RuntimeError("PAYSTACK_SECRET_KEY is not configured")
-    plan = plan_code or settings.paystack_plus_plan_code
-    payload = {
-        "email": email,
-        "amount": settings.paystack_plus_amount,
-        "currency": settings.paystack_currency,
-        "metadata": {"user_id": user_id, "product": "twual_plus"},
-    }
-    if plan:
-        payload["plan"] = plan
-    async with httpx.AsyncClient(timeout=settings.paystack_request_timeout_seconds) as client:
-        response = await client.post("https://api.paystack.co/transaction/initialize", json=payload, headers={"Authorization": f"Bearer {settings.paystack_secret_key}"})
-        response.raise_for_status()
-        return response.json()["data"]
 
 
 class ResendError(Exception):

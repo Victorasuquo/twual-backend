@@ -84,6 +84,7 @@ def make_admin(client) -> tuple[str, str]:
 
 def make_org(client, verified: bool = False) -> tuple[str, str, str]:
     token, user_id = register(client)
+    set_user(client, user_id, email_verified=True)  # onboarding requires a verified email
     org_id = client.post(f"{API}/sources/onboarding", headers=h(token), json={"name": "Lagos Fund", "organisation_type": "foundation"}).json()["id"]
 
     async def fn(db):

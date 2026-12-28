@@ -94,6 +94,64 @@ async def read_private_object(key: str) -> bytes:
     return await asyncio.to_thread(_local_path(key).read_bytes)
 
 
+PUBLIC_CACHE_CONTROL = "public, max-age=31536000, immutable"
+PUBLIC_LOCAL_PREFIX = "public"
+
+
+def _local_public_path(key: str) -> Path:
+    settings = get_settings()
+    root = (Path(settings.upload_dir) / PUBLIC_LOCAL_PREFIX).resolve()
+    destination = (root / validate_storage_key(key)).resolve()
+    if root not in destination.parents:
+        raise ValueError("Invalid local storage path")
+    return destination
+
+
+async def store_public_object(key: str, content: bytes, content_type: str) -> None:
+    """Store a world-readable object (logos, banners) in the public bucket.
+
+    Uses the same S3 client as private storage (STORAGE_ENDPOINT_URL, so Cloudflare R2 works) and
+    the STORAGE_PUBLIC_BUCKET bucket. Locally it falls back to uploads/public/, served by
+    GET /public/media/{key}. Keys are content-addressed, so objects are cached forever.
+    """
+    key = validate_storage_key(key)
+    settings = get_settings()
+    if uses_remote_storage():
+        if not settings.storage_public_bucket or not settings.storage_access_key or not settings.storage_secret_key:
+            raise RuntimeError("Public object storage is not configured")
+        await asyncio.to_thread(
+            _client().put_object,
+            Bucket=settings.storage_public_bucket,
+            Key=key,
+            Body=content,
+            ContentType=content_type,
+            CacheControl=PUBLIC_CACHE_CONTROL,
+        )
+        return
+    destination = _local_public_path(key)
+    await asyncio.to_thread(destination.parent.mkdir, parents=True, exist_ok=True)
+    await asyncio.to_thread(destination.write_bytes, content)
+
+
+async def read_public_object(key: str) -> bytes | None:
+    """Read a public-bucket object (used by the API's /public/media fallback). None if missing."""
+    key = validate_storage_key(key)
+    settings = get_settings()
+    if uses_remote_storage():
+        def _get() -> bytes | None:
+            try:
+                response = _client().get_object(Bucket=settings.storage_public_bucket, Key=key)
+            except Exception:  # noqa: BLE001 - a missing object is a 404 for the caller
+                return None
+            return response["Body"].read()
+
+        return await asyncio.to_thread(_get)
+    path = _local_public_path(key)
+    if not path.is_file():
+        return None
+    return await asyncio.to_thread(path.read_bytes)
+
+
 def public_url(key: str | None) -> str | None:
     """Public URL for an object in the public R2 bucket (logos, banners). Contract owned by workstream C.
 
