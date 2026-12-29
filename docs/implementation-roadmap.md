@@ -195,7 +195,7 @@ Implementation checklist:
 - [x] Redis-backed rate limiting and production fail-closed behavior
 - [x] Malware scanning adapter for CV and media uploads
 - [x] SSRF-safe source fetching
-- [ ] OWASP ASVS security review
+- [ ] OWASP ASVS security review (internal pre-launch review done 2026-12-29; external review still required)
 - [x] Data export and personal-data redaction workflow
 - [x] Retention policy enforcement job
 - [ ] Load and failure testing
@@ -211,6 +211,12 @@ Phase 4 implementation evidence so far:
 - `.github/workflows/ci.yml`, `docs/production-runbook.md`, and `docs/security-checklist.md` provide reproducible checks and release controls.
 - Account export/redaction and storage-key validation have automated tests.
 - `app/malware.py`, `app/retention.py`, `app/observability.py`, and `app/backups.py` provide the remaining operational adapters; `scripts/publish_backup_manifest.py` connects managed backup callbacks to the operations status view.
+
+Launch build (2026-12-29), branch `launch` in both repos:
+
+- Features: Google sign-in, direct signup with consent, Resend notifications (verify, reset, invites, org/opportunity decisions, deadline + application reminders, weekly digest, quota reset) with preferences and one-click unsubscribe; 5/day free quota and Twual Pro (₦999/mo); organisation portal (self-serve or admin invite, logo/banner, profile, evidence, team, analytics with unique viewers), public org profiles, verification inheritance and suspend kill-switch; Reels (YouTube IFrame player with autoplay on swipe, Instagram as link) with watch sessions, heartbeats and admin "Live now"; share links that open one item logged out, with OG previews; collections and weekly top picks; canonical taxonomy, fit scoring and CV parsing; hero rotator from the Google Sheet; PWA; AWS container deployment (`docs/deploy-aws.md`).
+- Hardening: typed JWTs, single-use refresh with reuse revocation, `token_version`, auth rate limits behind the ALB, SSRF-safe fetch, Supabase pooler settings, Celery NullPool engine, billing exploit fixes and webhook reprocessing, production fail-fast for every remote service.
+- Evidence: compile + ruff clean; pytest 214 passed, 0 skipped; `alembic upgrade head` + `alembic check` clean on SQLite and Postgres 16 (drift migration `f2a3b4c5d6e7`), downgrade/upgrade round-trip; `docker build` OK; 37-step HTTP smoke test against Postgres + Redis passed; all 9 beat jobs executed once; headless-Chrome tour of 15 routes at 390px and 1366px (no console errors, no overflow), signup → onboarding → quota → Lock → Locker, rotator count-up/pause/reduced-motion, PWA manifest + service worker; frontend typecheck + build.
 
 Phase 4 acceptance gate:
 
