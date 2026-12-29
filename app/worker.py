@@ -76,6 +76,7 @@ celery_app.conf.update(
         "quota-reset-nudge-daily": {"task": "app.worker.send_quota_reset_nudges", "schedule": crontab(hour=7, minute=30)},
         "deadline-reminders-daily": {"task": "app.worker.notify_deadlines", "schedule": crontab(hour=8, minute=0)},
         "application-reminders-daily": {"task": "app.worker.notify_applications", "schedule": crontab(hour=18, minute=0)},
+        "tracker-reminders-hourly": {"task": "app.worker.send_tracker_reminders", "schedule": crontab(minute=0)},
     },
 )
 
@@ -176,6 +177,11 @@ def notify_deadlines() -> str:
 @celery_app.task(name="app.worker.notify_applications")
 def notify_applications() -> str:
     return _run("notify_applications", _notify_applications)
+
+
+@celery_app.task(name="app.worker.send_tracker_reminders")
+def send_tracker_reminders() -> str:
+    return _run("send_tracker_reminders", _send_tracker_reminders)
 
 
 @celery_app.task(name="app.worker.send_weekly_digest")
@@ -381,6 +387,46 @@ async def _notify_applications(sessions: SessionFactory, now: datetime | None = 
                 failures += 1
                 logger.exception("Application reminder failed for move %s", move.id)
     return _finish("notify_applications", f"created {notified} application reminders", failures)
+
+
+async def _send_tracker_reminders(sessions: SessionFactory, now: datetime | None = None) -> str:
+    """Runner-set tracker reminders that are due: one in-app notification + email each, sent once."""
+    moment = _now(now)
+    notified = failures = 0
+    async with sessions() as db:
+        rows = (await db.execute(
+            select(Move, Opportunity, User)
+            .join(Opportunity, Opportunity.id == Move.opportunity_id)
+            .join(User, User.id == Move.user_id)
+            .where(Move.remind_at.is_not(None), Move.remind_at <= moment, Move.reminder_sent_at.is_(None), Move.status.not_in(("landed", "withdrawn")), User.deleted_at.is_(None))
+            .order_by(Move.remind_at)
+            .limit(5000)
+        )).all()
+        for move, opportunity, user in rows:
+            try:
+                remind_at = _aware(move.remind_at)
+                deadline = _aware(opportunity.deadline)
+                path = f"/app/tracker?open={opportunity.id}"
+                body = f"You asked us to remind you about {opportunity.title}."
+                if deadline and deadline > moment:
+                    left = (deadline.astimezone(LAGOS).date() - moment.astimezone(LAGOS).date()).days
+                    body += " It closes today." if left <= 0 else " It closes tomorrow." if left == 1 else f" It closes in {left} days."
+                created = await notify(
+                    db, user, "tracker_reminder", f"Reminder: {opportunity.title}", body,
+                    dedupe_key=f"tracker:{move.id}:{remind_at.isoformat()}",
+                    data={"opportunity_id": opportunity.id, "move_id": move.id, "share_code": opportunity.share_code, "link": path, "status": move.status},
+                    email_template="tracker_reminder" if await _emailable(db, user) else None,
+                    email_context={"name": user.full_name, "title": opportunity.title, "deadline": deadline, "status": move.status, "link": _frontend(path)},
+                    category="deadline_reminders",
+                )
+                move.reminder_sent_at = moment
+                notified += 1 if created else 0
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                failures += 1
+                logger.exception("Tracker reminder failed for move %s", move.id)
+    return _finish("send_tracker_reminders", f"sent {notified} tracker reminders", failures)
 
 
 async def _weekly_collection(db: AsyncSession, moment: datetime) -> list[tuple[Opportunity, str | None]]:

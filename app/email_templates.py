@@ -46,6 +46,7 @@ TEMPLATE_CATEGORIES: dict[str, str] = {
     "opportunity_rejected": TRANSACTIONAL,
     "deadline_reminder": "deadline_reminders",
     "application_reminder": "deadline_reminders",
+    "tracker_reminder": "deadline_reminders",
     "weekly_digest": "opportunity_digest",
     "quota_reset": "opportunity_digest",
 }
@@ -310,6 +311,16 @@ def _application_reminder(c: dict[str, Any]) -> _Spec:
                  "Continue application", safe_link(c.get("link"), frontend("/app")), "You got this email because you have an application in progress on Twual and reminders turned on.")
 
 
+def _tracker_reminder(c: dict[str, Any]) -> _Spec:
+    title = c.get("title") or "your application"
+    deadline = c.get("deadline")
+    closes = f"It closes on {format_deadline(deadline)}." if deadline else "Check the official site for the latest deadline."
+    stage = {"planned": "planned", "started": "in progress", "submitted": "submitted"}.get(str(c.get("status") or ""), "on your tracker")
+    return _Spec(f"Reminder: {title}", f"The reminder you set for {title}.", "Tracker reminder", "Your reminder is here",
+                 [f"Hi {first_name(c)}, you asked us to remind you about {title}. It is {stage} on your tracker.", closes],
+                 "Open your tracker", safe_link(c.get("link"), frontend("/app/tracker")), "You got this email because you set a reminder on Twual and reminders are turned on.")
+
+
 def _weekly_digest(c: dict[str, Any]) -> _Spec:
     items = list(c.get("items") or [])
     return _Spec("Your top picks on Twual this week", f"{len(items)} verified opportunities picked for you this week.", "This week on Twual", "Your top picks this week",
@@ -335,6 +346,7 @@ TEMPLATES: dict[str, Callable[[dict[str, Any]], _Spec]] = {
     "opportunity_rejected": _opportunity_rejected,
     "deadline_reminder": _deadline_reminder,
     "application_reminder": _application_reminder,
+    "tracker_reminder": _tracker_reminder,
     "weekly_digest": _weekly_digest,
     "quota_reset": _quota_reset,
 }
