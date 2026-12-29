@@ -14,6 +14,7 @@ def production_settings(**overrides) -> Settings:
         "frontend_url": "https://twual.com",
         "public_api_url": "https://api.twual.com",
         "paystack_pro_plan_code": "PLN_test",
+        "paystack_pro_yearly_plan_code": "PLN_test_year",
         "metrics_token": "metrics-token-value",
         "storage_bucket": "twual-private",
         "storage_access_key": "access",

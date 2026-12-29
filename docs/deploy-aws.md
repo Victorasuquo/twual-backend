@@ -53,6 +53,9 @@ METRICS_TOKEN=<random>
 ADMIN_EMAILS=<your email>
 GOOGLE_CLIENT_ID=... GOOGLE_CLIENT_SECRET=...
 PAYSTACK_SECRET_KEY=sk_live_... PAYSTACK_PUBLIC_KEY=pk_live_... PAYSTACK_PRO_PLAN_CODE=PLN_...
+PAYSTACK_PRO_YEARLY_PLAN_CODE=PLN_...
+# Optional, both or neither (needs Paystack USD approval):
+PAYSTACK_PRO_USD_PLAN_CODE=PLN_... PAYSTACK_PRO_USD_YEARLY_PLAN_CODE=PLN_...
 PAYSTACK_CALLBACK_URL=https://twual.com/app/billing/result
 PAYSTACK_WEBHOOK_URL=https://api.twual.com/api/v1/billing/paystack/webhook
 RESEND_API_KEY=re_...
@@ -95,7 +98,23 @@ That's deliberate.
   - Authorised JavaScript origin: `https://twual.com`.
   - Publish the consent screen (scopes: openid, email, profile).
 - **Paystack** (needs CAC registration and KYC for live keys).
-  - Create the plan "Twual Pro", NGN 999 monthly, and copy its `PLN_` code.
+  - Create the Twual Pro plans and copy each `PLN_` code into its setting. The amounts must match
+    the API's prices exactly (the API rejects payments below its price, and in the wrong currency):
+
+    | Plan name | Currency | Amount | Interval | Setting |
+    | --- | --- | --- | --- | --- |
+    | Twual Pro | NGN | 999.00 | Monthly | `PAYSTACK_PRO_PLAN_CODE` (required) |
+    | Twual Pro (yearly) | NGN | 11,389.00 | Annually | `PAYSTACK_PRO_YEARLY_PLAN_CODE` (required) |
+    | Twual Pro USD | USD | 0.99 | Monthly | `PAYSTACK_PRO_USD_PLAN_CODE` (optional) |
+    | Twual Pro USD (yearly) | USD | 11.29 | Annually | `PAYSTACK_PRO_USD_YEARLY_PLAN_CODE` (optional) |
+
+    Yearly is 12 months less 5%. If you change a price, change the matching `PAYSTACK_PRO_*_AMOUNT`
+    setting too (kobo or cents).
+  - USD is optional: Paystack must first enable USD settlement for the business (request it from
+    Paystack support; it needs a domiciliary account). Set both USD plan codes or neither; the API
+    refuses to start with only one. Until they are set, the site hides the USD option.
+  - Twual Pro AI ($5/month) is shown as "Coming soon" and has no Paystack plan; the API refuses to
+    sell it.
   - Set the webhook URL to `https://api.twual.com/api/v1/billing/paystack/webhook` and the callback URL
     to `https://twual.com/app/billing/result`.
 - **Vercel (frontend).**

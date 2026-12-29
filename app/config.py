@@ -44,6 +44,14 @@ class Settings(BaseSettings):
     paystack_plus_amount: int = 99900
     paystack_pro_plan_code: str = ""
     paystack_pro_amount: int = 99900  # kobo: N999.00 a month
+    # Yearly NGN: 12 months less 5% (N999 x 12 x 0.95 = N11,389.00).
+    paystack_pro_yearly_plan_code: str = ""
+    paystack_pro_yearly_amount: int = 1138900
+    # USD prices (cents). Paystack must approve the merchant for USD; both codes or neither.
+    paystack_pro_usd_plan_code: str = ""
+    paystack_pro_usd_amount: int = 99  # $0.99 a month
+    paystack_pro_usd_yearly_plan_code: str = ""
+    paystack_pro_usd_yearly_amount: int = 1129  # $0.99 x 12 x 0.95 = $11.29
     paystack_currency: str = "NGN"
     paystack_callback_url: str = ""
     paystack_webhook_url: str = ""
@@ -202,6 +210,10 @@ def validate_production_config(settings: Settings | None = None) -> None:
         raise RuntimeError("Production requires PAYSTACK_SECRET_KEY for billing webhooks")
     if not (current.paystack_pro_plan_code or current.paystack_plus_plan_code):
         raise RuntimeError("Production requires PAYSTACK_PRO_PLAN_CODE for the Twual Pro plan")
+    if not current.paystack_pro_yearly_plan_code:
+        raise RuntimeError("Production requires PAYSTACK_PRO_YEARLY_PLAN_CODE for yearly Twual Pro")
+    if bool(current.paystack_pro_usd_plan_code) != bool(current.paystack_pro_usd_yearly_plan_code):
+        raise RuntimeError("Set both PAYSTACK_PRO_USD_PLAN_CODE and PAYSTACK_PRO_USD_YEARLY_PLAN_CODE, or neither")
     if current.metrics_enabled and not current.metrics_token:
         raise RuntimeError("Production requires METRICS_TOKEN when METRICS_ENABLED is true")
     if not current.clamav_host:

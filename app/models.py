@@ -371,6 +371,9 @@ class Subscription(Base):
     provider_subscription_ref: Mapped[str | None] = mapped_column(String(180), unique=True, nullable=True)
     provider_subscription_token: Mapped[str | None] = mapped_column(String(180), nullable=True)
     plan_code: Mapped[str] = mapped_column(String(120))
+    # "month" | "year" and the price currency; NULL on rows written before yearly/USD (= month, NGN).
+    billing_interval: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
     status: Mapped[str] = mapped_column(String(40), default="pending", index=True)
     current_period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cancel_at_period_end: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -405,6 +408,8 @@ class BillingCheckoutSession(Base):
     authorization_url: Mapped[str | None] = mapped_column(String(800), nullable=True)
     amount: Mapped[int] = mapped_column(Integer)
     currency: Mapped[str] = mapped_column(String(8), default="NGN")
+    # "month" | "year"; NULL on sessions created before yearly billing (= month).
+    billing_interval: Mapped[str | None] = mapped_column(String(16), nullable=True)
     status: Mapped[str] = mapped_column(String(40), default="pending", index=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     provider_response: Mapped[dict] = mapped_column(JSON_STORE, default=dict)

@@ -15,15 +15,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..billing import (
     FREE_CODE,
+    PRO_AI_CODE,
+    PRO_AI_DISPLAY_NAME,
+    PRO_AI_FEATURES,
+    PRO_AI_USD_MONTHLY_CENTS,
     PRO_CODE,
     PRO_CODES,
     PlanDefinition,
+    Price,
     active_pro_entitlement,
     apply_provider_event,
     entitlement_is_current,
+    find_price,
+    format_minor,
     free_plan,
     latest_pro_subscription,
     pro_plan,
+    pro_prices,
     process_payment_event_by_id,
     verification_event,
     webhook_event_id,
@@ -47,6 +55,7 @@ from ..schemas import (
     BillingCheckoutStatusResponse,
     BillingPaymentResponse,
     BillingPlanResponse,
+    BillingPriceResponse,
     BillingSummaryResponse,
     SubscriptionResponse,
 )
@@ -55,19 +64,62 @@ from .common import is_expired
 router = APIRouter()
 
 
-def plan_response(plan: PlanDefinition, configured: bool | None = None) -> BillingPlanResponse:
+def price_response(price: Price, monthly_for_currency: int | None = None, available: bool | None = None) -> BillingPriceResponse:
+    months = 12 if price.interval == "year" else 1
+    equivalent = round(price.amount_minor / months)
+    savings = 0
+    if price.interval == "year" and monthly_for_currency:
+        savings = max(0, round((1 - price.amount_minor / (monthly_for_currency * 12)) * 100))
+    return BillingPriceResponse(
+        interval=price.interval, currency=price.currency, amount_minor=price.amount_minor,
+        display_amount=format_minor(price.amount_minor, price.currency),
+        monthly_equivalent_minor=equivalent, monthly_equivalent_display=format_minor(equivalent, price.currency),
+        savings_percent=savings, available=price.available if available is None else available,
+    )
+
+
+def catalogue_responses(prices: list[Price]) -> list[BillingPriceResponse]:
+    monthly = {price.currency: price.amount_minor for price in prices if price.interval == "month"}
+    return [price_response(price, monthly.get(price.currency)) for price in prices]
+
+
+def plan_response(plan: PlanDefinition, configured: bool | None = None, prices: list[Price] | None = None) -> BillingPlanResponse:
     settings = get_settings()
     if configured is None:
         configured = plan.code == FREE_CODE or bool(settings.paystack_secret_key and plan.paystack_plan_code)
-    return BillingPlanResponse(code=plan.code, display_name=plan.display_name, price_minor=plan.price_minor, currency=plan.currency, interval=plan.interval, features=plan.features, active=plan.active, paystack_configured=configured)
+    price_rows: list[BillingPriceResponse] = []
+    if plan.code == FREE_CODE:
+        price_rows = [price_response(Price(FREE_CODE, interval, currency, 0, None, True)) for currency in ("NGN", "USD") for interval in ("month", "year")]
+    elif prices:
+        price_rows = catalogue_responses(prices)
+    return BillingPlanResponse(
+        code=plan.code, display_name=plan.display_name, price_minor=plan.price_minor, currency=plan.currency,
+        interval=plan.interval, features=plan.features, active=plan.active, paystack_configured=configured,
+        available=plan.active and (plan.code == FREE_CODE or any(row.available for row in price_rows)),
+        tagline="Start free, every category" if plan.code == FREE_CODE else "Unlimited opportunities, every day",
+        prices=price_rows,
+    )
+
+
+def pro_ai_response() -> BillingPlanResponse:
+    usd = Price(PRO_AI_CODE, "month", "USD", PRO_AI_USD_MONTHLY_CENTS, None, False)
+    return BillingPlanResponse(
+        code=PRO_AI_CODE, display_name=PRO_AI_DISPLAY_NAME, price_minor=PRO_AI_USD_MONTHLY_CENTS, currency="USD",
+        interval="monthly", features=list(PRO_AI_FEATURES), active=False, paystack_configured=False,
+        available=False, coming_soon=True, tagline="AI that helps you apply. Naira pricing at launch.",
+        prices=[price_response(usd, available=False)],
+    )
 
 
 @router.get("/billing/plans", response_model=list[BillingPlanResponse])
 async def billing_plans(db: AsyncSession = Depends(get_db)) -> list[BillingPlanResponse]:
+    """Free, Twual Pro (four prices: month/year x NGN/USD, each with availability) and the
+    coming-soon Twual Pro AI (never purchasable)."""
     pro = await pro_plan(db)
     plans = [plan_response(free_plan())]
     if pro.active:
-        plans.append(plan_response(pro))
+        plans.append(plan_response(pro, prices=await pro_prices(db)))
+    plans.append(pro_ai_response())
     return plans
 
 
@@ -80,21 +132,28 @@ async def my_quota(user: User = Depends(current_user), db: AsyncSession = Depend
 @router.post("/billing/checkout", response_model=BillingCheckoutResponse)
 async def billing_checkout(payload: BillingCheckoutRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> BillingCheckoutResponse:
     settings = get_settings()
+    requested = payload.requested_plan
+    if requested == PRO_AI_CODE:
+        raise HTTPException(status_code=409, detail="Twual Pro AI is coming soon and cannot be bought yet")
     plan = await pro_plan(db)
     if not plan.active:
         raise HTTPException(status_code=404, detail="Twual Pro is not available right now")
+    price = await find_price(db, payload.interval, payload.currency)
+    if not price.available:
+        raise HTTPException(status_code=409, detail=f"Twual Pro is not available {'yearly' if price.interval == 'year' else 'monthly'} in {price.currency} yet")
     if await active_pro_entitlement(db, user.id):
         raise HTTPException(status_code=409, detail="Twual Pro is already active for this account")
     pending = await db.scalar(select(BillingCheckoutSession).where(BillingCheckoutSession.user_id == user.id, BillingCheckoutSession.plan_code.in_(PRO_CODES), BillingCheckoutSession.status == "pending").order_by(BillingCheckoutSession.created_at.desc()))
-    if pending and pending.authorization_url and pending.amount >= plan.price_minor and (not pending.expires_at or not is_expired(pending.expires_at)):
+    same_price = bool(pending and (pending.billing_interval or "month") == price.interval and (pending.currency or "NGN") == price.currency)
+    if pending and same_price and pending.authorization_url and pending.amount >= price.amount_minor and (not pending.expires_at or not is_expired(pending.expires_at)):
         return BillingCheckoutResponse(reference=pending.reference, authorization_url=pending.authorization_url, checkout_session_id=pending.id, status=pending.status)
 
     reference = f"twual_{secrets.token_urlsafe(18)}"
-    session = BillingCheckoutSession(user_id=user.id, plan_code=PRO_CODE, reference=reference, amount=plan.price_minor, currency=plan.currency, status="pending", expires_at=datetime.now(timezone.utc) + timedelta(hours=2))
+    session = BillingCheckoutSession(user_id=user.id, plan_code=PRO_CODE, reference=reference, amount=price.amount_minor, currency=price.currency, billing_interval=price.interval, status="pending", expires_at=datetime.now(timezone.utc) + timedelta(hours=2))
     db.add(session)
     await db.flush()
     try:
-        checkout = await PaystackProvider().initialize_transaction(email=user.email, amount=session.amount, currency=session.currency, plan_code=plan.paystack_plan_code, metadata={"user_id": user.id, "product": PRO_CODE, "checkout_session_id": session.id}, callback_url=settings.paystack_callback_url or f"{settings.frontend_url.rstrip('/')}/app/billing/result", reference=reference)
+        checkout = await PaystackProvider().initialize_transaction(email=user.email, amount=session.amount, currency=session.currency, plan_code=price.paystack_plan_code, metadata={"user_id": user.id, "product": PRO_CODE, "checkout_session_id": session.id, "interval": price.interval, "currency": price.currency}, callback_url=settings.paystack_callback_url or f"{settings.frontend_url.rstrip('/')}/app/billing/result", reference=reference)
     except Exception as exc:
         session.status = "failed"
         session.provider_response = {"error": str(exc)[:500]}
@@ -104,7 +163,9 @@ async def billing_checkout(payload: BillingCheckoutRequest, user: User = Depends
     session.provider_response = checkout
     subscription = await db.scalar(select(Subscription).where(Subscription.user_id == user.id, Subscription.plan_code.in_(PRO_CODES), Subscription.status == "pending"))
     if not subscription:
-        db.add(Subscription(user_id=user.id, plan_code=PRO_CODE, status="pending"))
+        db.add(Subscription(user_id=user.id, plan_code=PRO_CODE, status="pending", billing_interval=price.interval, currency=price.currency))
+    else:
+        subscription.billing_interval, subscription.currency = price.interval, price.currency
     await db.commit()
     if not session.authorization_url:
         raise HTTPException(status_code=503, detail="Paystack did not return a checkout URL")
@@ -122,7 +183,7 @@ async def billing_summary(user: User = Depends(current_user), db: AsyncSession =
     payment = await db.scalar(select(BillingPayment).where(BillingPayment.user_id == user.id).order_by(BillingPayment.created_at.desc()))
     pending = await db.scalar(select(BillingCheckoutSession).where(BillingCheckoutSession.user_id == user.id, BillingCheckoutSession.status == "pending"))
     pending_active = bool(pending and (not pending.expires_at or not is_expired(pending.expires_at)))
-    return BillingSummaryResponse(current_plan=plan_response(pro) if entitlement else plan_response(free_plan()), subscription=SubscriptionResponse.model_validate(subscription) if subscription else None, entitlement_active=bool(entitlement), pending_checkout=pending_active, latest_payment_status=payment.status if payment else None, next_billing_date=subscription.current_period_end if subscription and entitlement else None)
+    return BillingSummaryResponse(current_plan=plan_response(pro, prices=await pro_prices(db)) if entitlement else plan_response(free_plan()), subscription=SubscriptionResponse.model_validate(subscription) if subscription else None, entitlement_active=bool(entitlement), pending_checkout=pending_active, latest_payment_status=payment.status if payment else None, next_billing_date=subscription.current_period_end if subscription and entitlement else None)
 
 
 @router.get("/billing/checkout/{reference}", response_model=BillingCheckoutStatusResponse)
@@ -139,7 +200,7 @@ async def billing_checkout_status(reference: str, user: User = Depends(current_u
     if session.expires_at and is_expired(session.expires_at) and status == "pending":
         status = "expired"
     message = "Payment is being confirmed by Paystack." if status == "pending" else ("The amount paid did not match the Twual Pro price. Contact support for help." if status == "rejected" else None)
-    return BillingCheckoutStatusResponse(reference=reference, status=status, plan_code=PRO_CODE if session.plan_code in PRO_CODES else session.plan_code, authorization_url=session.authorization_url, payment_status=payment.status if payment else None, subscription_status=subscription.status if subscription else None, entitlement_active=bool(entitlement), message=message)
+    return BillingCheckoutStatusResponse(reference=reference, status=status, plan_code=PRO_CODE if session.plan_code in PRO_CODES else session.plan_code, authorization_url=session.authorization_url, payment_status=payment.status if payment else None, subscription_status=subscription.status if subscription else None, entitlement_active=bool(entitlement), message=message, billing_interval=session.billing_interval or "month", currency=session.currency or "NGN", amount=session.amount)
 
 
 @router.post("/billing/checkout/{reference}/verify", response_model=BillingCheckoutStatusResponse)

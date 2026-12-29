@@ -4,12 +4,18 @@ Paystack is the payment authority; this module owns the local, idempotent subscr
 entitlement projection exposed to Twual users.
 
 Twual Pro (plan code ``twual_pro``) is the only paid tier. Rows written under the legacy code
-``twual_plus`` keep working and are treated as Pro everywhere.
+``twual_plus`` keep working and are treated as Pro everywhere. Pro is sold at four prices (the
+catalogue, ``pro_prices``): monthly or yearly, in NGN or USD, each with its own Paystack plan
+code. Twual Pro AI (``twual_pro_ai``) is listed as coming soon and can never be bought.
 
 Grant rules (each one closes an exploit):
 - Pro is granted only when the event matches a BillingCheckoutSession by reference, a known
-  Subscription by subscription code, or the configured Paystack plan code, AND the amount is at
-  least the plan price AND the currency is NGN. Metadata alone never grants anything.
+  Subscription by subscription code, or one of the configured Paystack plan codes, AND the amount
+  is at least that price AND the currency is that price's currency. The expected price comes from
+  the checkout session, else the event's plan code, else the subscription's recorded price, else
+  monthly NGN. Metadata alone never grants anything.
+- The paid period is one month or twelve months by the price's interval (Paystack's
+  next_payment_date wins when present).
 - Users are resolved from the checkout session, then metadata, then subscription_code, then
   customer.customer_code, then the customer email (renewals carry no metadata).
 - ``period_end`` comes from next_payment_date, or paid_at plus the plan interval; never paid_at.
@@ -60,7 +66,21 @@ FREE_FEATURES = [
     "Personalised Line and Locker",
     "Reels and shared links",
 ]
-REQUIRED_CURRENCY = "NGN"
+PRO_AI_CODE = "twual_pro_ai"
+PRO_AI_DISPLAY_NAME = "Twual Pro AI"
+PRO_AI_FEATURES = [
+    "Everything in Twual Pro",
+    "AI CV review, tailored to each opportunity",
+    "AI-drafted application essays and cover letters",
+    "AI eligibility check before you apply",
+    "Interview prep with AI",
+]
+PRO_AI_USD_MONTHLY_CENTS = 500
+REQUIRED_CURRENCY = "NGN"  # the default (and legacy) price currency
+CURRENCIES = ("NGN", "USD")
+INTERVALS = ("month", "year")
+# Paystack plan intervals for our two billing intervals.
+PAYSTACK_INTERVAL = {"month": "monthly", "year": "annually"}
 # Renewal charges land shortly after the period ends; keep Pro alive meanwhile.
 RENEWAL_GRACE = timedelta(hours=24)
 
@@ -75,6 +95,86 @@ class PlanDefinition:
     features: list[str] = field(default_factory=list)
     paystack_plan_code: str | None = None
     active: bool = True
+
+
+@dataclass(frozen=True)
+class Price:
+    """One purchasable Twual Pro price. ``available`` is False when its plan code is unset."""
+
+    plan: str
+    interval: str  # month | year
+    currency: str  # NGN | USD
+    amount_minor: int  # kobo or cents
+    paystack_plan_code: str | None
+    available: bool
+
+    @property
+    def paystack_interval(self) -> str:
+        return PAYSTACK_INTERVAL[self.interval]
+
+
+def normalise_interval(value: str | None) -> str:
+    value = (value or "month").strip().lower()
+    if value in {"year", "yearly", "annual", "annually"}:
+        return "year"
+    return "month"
+
+
+def format_minor(amount_minor: int, currency: str) -> str:
+    """₦11,389 / $11.29 / $5: no decimals when the amount is whole, two otherwise."""
+    major = amount_minor / 100
+    symbol = "₦" if currency == "NGN" else "$"
+    if amount_minor % 100 == 0:
+        return f"{symbol}{int(major):,}"
+    return f"{symbol}{major:,.2f}"
+
+
+async def pro_prices(db) -> list[Price]:
+    """The Twual Pro catalogue: (month|year) x (NGN|USD).
+
+    Monthly NGN is always available (the launch price; without a plan code it is a one-off
+    charge, and production requires the code). Every other price needs its Paystack plan code.
+    """
+    settings = get_settings()
+    row = await db.scalar(select(BillingPlan).where(BillingPlan.code == PRO_CODE))
+    monthly_ngn = int(row.price_minor if row and row.price_minor else settings.paystack_pro_amount)
+    codes = {
+        ("month", "NGN"): configured_paystack_plan_code(row),
+        ("year", "NGN"): settings.paystack_pro_yearly_plan_code,
+        ("month", "USD"): settings.paystack_pro_usd_plan_code,
+        ("year", "USD"): settings.paystack_pro_usd_yearly_plan_code,
+    }
+    amounts = {
+        ("month", "NGN"): monthly_ngn,
+        ("year", "NGN"): int(settings.paystack_pro_yearly_amount),
+        ("month", "USD"): int(settings.paystack_pro_usd_amount),
+        ("year", "USD"): int(settings.paystack_pro_usd_yearly_amount),
+    }
+    prices = []
+    for currency in CURRENCIES:
+        for interval in INTERVALS:
+            code = codes[(interval, currency)] or None
+            available = (interval, currency) == ("month", "NGN") or bool(code)
+            prices.append(Price(PRO_CODE, interval, currency, amounts[(interval, currency)], code, available))
+    return prices
+
+
+async def find_price(db, interval: str | None, currency: str | None) -> Price:
+    interval = normalise_interval(interval)
+    currency = (currency or REQUIRED_CURRENCY).upper()
+    for price in await pro_prices(db):
+        if price.interval == interval and price.currency == currency:
+            return price
+    raise LookupError(f"No Twual Pro price for {interval}/{currency}")
+
+
+async def price_for_plan_code(db, paystack_plan_code: str | None) -> Price | None:
+    if not paystack_plan_code:
+        return None
+    for price in await pro_prices(db):
+        if price.paystack_plan_code and price.paystack_plan_code == str(paystack_plan_code):
+            return price
+    return None
 
 
 def as_utc(value: datetime | None) -> datetime | None:
@@ -276,7 +376,22 @@ class EventContext:
     user_id: str | None
     checkout: BillingCheckoutSession | None
     subscription: Subscription | None
-    plan_matched: bool
+    plan_price: Price | None  # the catalogue price whose Paystack plan code the event carries
+
+    @property
+    def plan_matched(self) -> bool:
+        return self.plan_price is not None
+
+
+async def expected_price(db, ctx: EventContext, known_subscription: bool) -> Price:
+    """The price a success event must pay: checkout, else event plan code, else subscription."""
+    if ctx.checkout:
+        return await find_price(db, ctx.checkout.billing_interval, ctx.checkout.currency)
+    if ctx.plan_price:
+        return ctx.plan_price
+    if known_subscription and ctx.subscription:
+        return await find_price(db, ctx.subscription.billing_interval, ctx.subscription.currency)
+    return await find_price(db, "month", REQUIRED_CURRENCY)
 
 
 async def _resolve(db, data: dict) -> EventContext:
@@ -308,10 +423,8 @@ async def _resolve(db, data: dict) -> EventContext:
     if not subscription and user_id:
         subscription = await latest_pro_subscription(db, user_id)
 
-    configured = configured_paystack_plan_code(await db.scalar(select(BillingPlan).where(BillingPlan.code == PRO_CODE)))
-    event_plan_code = _plan_info(data).get("plan_code")
-    plan_matched = bool(configured and event_plan_code and str(event_plan_code) == configured)
-    return EventContext(user_id=user_id, checkout=checkout, subscription=subscription if subscription and subscription.plan_code in PRO_CODES else None, plan_matched=plan_matched)
+    plan_price = await price_for_plan_code(db, _plan_info(data).get("plan_code"))
+    return EventContext(user_id=user_id, checkout=checkout, subscription=subscription if subscription and subscription.plan_code in PRO_CODES else None, plan_price=plan_price)
 
 
 async def apply_provider_event(db, event_name: str, payload: dict) -> str:
@@ -327,7 +440,6 @@ async def apply_provider_event(db, event_name: str, payload: dict) -> str:
         logger.warning("billing_event_unresolved", extra={"event": event_name})
         return "ignored_unknown_user"
     settings = get_settings()
-    plan = await pro_plan(db)
     reference = str(data.get("reference")) if data.get("reference") else None
     subscription_code = provider_subscription_code(data)
     customer = _customer(data)
@@ -336,10 +448,14 @@ async def apply_provider_event(db, event_name: str, payload: dict) -> str:
     if kind == "success":
         if not (ctx.checkout or known_subscription or ctx.plan_matched):
             return "ignored_unmatched"
+        try:
+            price = await expected_price(db, ctx, known_subscription)
+        except LookupError:
+            return "ignored_unmatched"
         amount = event_amount(data)
         currency = event_currency(data)
-        minimum = max(plan.price_minor, ctx.checkout.amount if ctx.checkout else 0)
-        if amount is None or amount < minimum or currency != REQUIRED_CURRENCY:
+        minimum = max(price.amount_minor, ctx.checkout.amount if ctx.checkout else 0)
+        if amount is None or amount < minimum or currency != price.currency:
             logger.warning("billing_event_amount_rejected", extra={"event": event_name, "amount": amount, "currency": currency})
             if reference and event_name == "charge.success":
                 await _upsert_payment(db, reference=reference, values={"user_id": ctx.user_id, "checkout_session_id": ctx.checkout.id if ctx.checkout else None, "amount": amount or 0, "currency": currency or "", "status": "rejected", "provider_payload": payload})
@@ -349,9 +465,12 @@ async def apply_provider_event(db, event_name: str, payload: dict) -> str:
             subscription = Subscription(user_id=ctx.user_id, plan_code=PRO_CODE, status="active")
             db.add(subscription)
             await db.flush()
-        period_end = event_period_end(data, _plan_info(data).get("interval") or plan.interval)
+        # The period comes from our price, never from an interval in the event payload.
+        period_end = event_period_end(data, price.paystack_interval)
         current_end = as_utc(subscription.current_period_end)
         subscription.plan_code = PRO_CODE
+        subscription.billing_interval = price.interval
+        subscription.currency = price.currency
         subscription.status = "active"
         subscription.last_payment_status = "success"
         subscription.cancel_at_period_end = False
