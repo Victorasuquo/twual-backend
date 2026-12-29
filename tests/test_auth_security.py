@@ -265,6 +265,7 @@ def production(**overrides) -> Settings:
         "resend_api_key": "re_test",
         "paystack_secret_key": "sk_test",
         "paystack_pro_plan_code": "PLN_pro",
+        "paystack_pro_yearly_plan_code": "PLN_pro_year",
         "metrics_token": "metrics-token",
         "clamav_host": "clamav.internal",
     }
@@ -274,6 +275,7 @@ def production(**overrides) -> Settings:
 
 def test_production_config_accepts_complete_settings() -> None:
     validate_production_config(production())
+    validate_production_config(production(paystack_pro_usd_plan_code="PLN_usd", paystack_pro_usd_yearly_plan_code="PLN_usd_year"))
 
 
 @pytest.mark.parametrize(
@@ -286,6 +288,9 @@ def test_production_config_accepts_complete_settings() -> None:
         ({"frontend_url": "http://twual.com"}, "FRONTEND_URL"),
         ({"public_api_url": "http://localhost:8000"}, "PUBLIC_API_URL"),
         ({"paystack_pro_plan_code": ""}, "PAYSTACK_PRO_PLAN_CODE"),
+        ({"paystack_pro_yearly_plan_code": ""}, "PAYSTACK_PRO_YEARLY_PLAN_CODE"),
+        ({"paystack_pro_usd_plan_code": "PLN_usd"}, "PAYSTACK_PRO_USD_YEARLY_PLAN_CODE"),
+        ({"paystack_pro_usd_yearly_plan_code": "PLN_usd_year"}, "PAYSTACK_PRO_USD_PLAN_CODE"),
         ({"resend_from_email": "Twual <hello@twual.app>"}, "RESEND_FROM_EMAIL"),
         ({"resend_notifications_from_email": "x@eviltwual.com"}, "RESEND_NOTIFICATIONS_FROM_EMAIL"),
         ({"metrics_token": ""}, "METRICS_TOKEN"),

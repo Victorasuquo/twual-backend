@@ -37,7 +37,7 @@ def test_runner_can_read_billing_summary_without_provider_credentials() -> None:
         plans = client.get("/api/v1/billing/plans")
         assert plans.status_code == 200
         by_code = {plan["code"]: plan for plan in plans.json()}
-        assert set(by_code) == {"twual_free", "twual_pro"}
+        assert set(by_code) == {"twual_free", "twual_pro", "twual_pro_ai"}
         assert by_code["twual_pro"]["display_name"] == "Twual Pro"
         assert by_code["twual_pro"]["price_minor"] == 99900
         assert by_code["twual_pro"]["features"][0] == "Unlimited opportunities every day"

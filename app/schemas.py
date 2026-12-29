@@ -507,23 +507,66 @@ class SubscriptionResponse(BaseModel):
     cancel_at_period_end: bool = False
     cancelled_at: datetime | None = None
     last_payment_status: str | None = None
+    billing_interval: str | None = None  # month | year (NULL on legacy rows = month)
+    currency: str | None = None  # NGN | USD (NULL on legacy rows = NGN)
+
+
+class BillingPriceResponse(BaseModel):
+    interval: Literal["month", "year"]
+    currency: Literal["NGN", "USD"]
+    amount_minor: int  # kobo / cents
+    display_amount: str  # "₦11,389", "$0.99"
+    monthly_equivalent_minor: int
+    monthly_equivalent_display: str
+    savings_percent: int = 0  # vs paying monthly for 12 months
+    available: bool
 
 
 class BillingPlanResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     code: str
     display_name: str
+    # Legacy fields: the monthly NGN price (Free: 0).
     price_minor: int
     currency: str
     interval: str
     features: list
     active: bool
     paystack_configured: bool = False
+    available: bool = True  # can be bought now (Free: always True)
+    coming_soon: bool = False
+    tagline: str | None = None
+    prices: list[BillingPriceResponse] = Field(default_factory=list)
 
 
 class BillingCheckoutRequest(BaseModel):
-    # twual_plus is the legacy code and is treated as twual_pro.
-    plan_code: str = Field(default="twual_pro", pattern="^twual_(pro|plus)$")
+    """{plan, interval, currency}. ``plan_code`` is the legacy field; alone it means monthly NGN.
+
+    twual_plus is the legacy code and is treated as twual_pro. twual_pro_ai is coming soon and is
+    rejected by the endpoint (409).
+    """
+
+    plan: str | None = Field(default=None, pattern="^twual_(pro|plus|pro_ai)$")
+    plan_code: str | None = Field(default=None, pattern="^twual_(pro|plus|pro_ai)$")
+    interval: Literal["month", "year"] = "month"
+    currency: Literal["NGN", "USD"] = "NGN"
+
+    @field_validator("interval", mode="before")
+    @classmethod
+    def _interval(cls, value):
+        if isinstance(value, str):
+            value = value.strip().lower()
+            return {"monthly": "month", "yearly": "year", "annual": "year", "annually": "year"}.get(value, value)
+        return value
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _currency(cls, value):
+        return value.strip().upper() if isinstance(value, str) else value
+
+    @property
+    def requested_plan(self) -> str:
+        return self.plan or self.plan_code or "twual_pro"
 
 
 class BillingCheckoutResponse(BaseModel):
@@ -542,6 +585,9 @@ class BillingCheckoutStatusResponse(BaseModel):
     subscription_status: str | None = None
     entitlement_active: bool = False
     message: str | None = None
+    billing_interval: str | None = None
+    currency: str | None = None
+    amount: int | None = None
 
 
 class BillingPaymentResponse(BaseModel):
