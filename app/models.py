@@ -16,6 +16,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy import false as sa_false
 from sqlalchemy.dialects.postgresql import JSONB
@@ -177,6 +178,11 @@ class Move(Base):
     opportunity_id: Mapped[str] = mapped_column(ForeignKey("opportunities.id"), index=True)
     status: Mapped[str] = mapped_column(String(40), default="planned")
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Tracker: an optional Runner-set reminder (sent once, see worker._send_tracker_reminders)
+    # and a checklist of {id, label, done} items seeded from the opportunity's documents/steps.
+    remind_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    reminder_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    checklist: Mapped[list] = mapped_column(JSON_STORE, default=list, server_default=text("'[]'"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 

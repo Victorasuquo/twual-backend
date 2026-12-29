@@ -266,4 +266,9 @@ Verification evidence so far:
 - Frontend TypeScript and Vite production build pass.
 - `/app` uses real login, Line, search, Lock, notification, and Move APIs; it does not use fabricated feed data.
 
+Application tracker (Locker + Trail as one view), DONE:
+
+- `GET /tracker` (Locked or Moved items with urgency, days left and a stage summary), `PATCH /trail/{opportunity_id}` (status, notes, reminder, checklist), checklist seeding from required documents/steps, and an hourly `send_tracker_reminders` beat job. Migration `a7c1e2d3f4b5`.
+- Evidence: `tests/test_tracker.py`, full suite, Ruff and compile pass; Alembic upgrade/downgrade/upgrade and `alembic check` are clean on SQLite; headless Chrome at 390px and 1366px exercised Lock, stage change, checklist, reminder, notes and board/list with no console errors.
+
 Current active phase: **Phase 5 — Post-launch activation, intelligence, and scale**

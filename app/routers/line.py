@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import quota, taxonomy
+from .. import tracker as tracker_lib
 from ..db import get_db
 from ..dependencies import current_user
 from ..models import (
@@ -38,6 +39,9 @@ from ..schemas import (
     MoveStepResponse,
     OpportunityEventCreate,
     OpportunityResponse,
+    TrackerItem,
+    TrackerResponse,
+    TrailUpdate,
     TrustReportCreate,
     TrustReportResponse,
 )
@@ -289,7 +293,10 @@ async def unlock(opportunity_id: str, user: User = Depends(current_user), db: As
 
 def _move_response(move: Move, opportunity: Opportunity | None = None) -> MoveResponse:
     brief = MoveOpportunityBrief(id=opportunity.id, title=opportunity.title, category=opportunity.category, deadline=opportunity.deadline, share_code=opportunity.share_code) if opportunity else None
-    return MoveResponse(id=move.id, opportunity_id=move.opportunity_id, status=move.status, notes=move.notes, updated_at=move.updated_at, opportunity=brief)
+    return MoveResponse(
+        id=move.id, opportunity_id=move.opportunity_id, status=move.status, notes=move.notes, updated_at=move.updated_at,
+        remind_at=tracker_lib.aware(move.remind_at), checklist=tracker_lib.clean_checklist(move.checklist), opportunity=brief,
+    )
 
 
 @router.post("/opportunities/{opportunity_id}/move", response_model=MoveResponse, responses={402: {"description": "Daily free quota reached"}})
@@ -303,8 +310,10 @@ async def move(opportunity_id: str, payload: MoveRequest, user: User = Depends(c
         if existing:
             existing.status, existing.notes = payload.status, payload.notes
         else:
-            existing = Move(user_id=user.id, opportunity_id=item.id, status=payload.status, notes=payload.notes)
+            existing = Move(user_id=user.id, opportunity_id=item.id, status=payload.status, notes=payload.notes, checklist=tracker_lib.seed_checklist(item))
             db.add(existing)
+        if not existing.checklist:
+            existing.checklist = tracker_lib.seed_checklist(item)
         try:
             await db.flush()
             if changed:
@@ -325,6 +334,57 @@ async def trail(user: User = Depends(current_user), db: AsyncSession = Depends(g
         select(Move, Opportunity).join(Opportunity, Opportunity.id == Move.opportunity_id).where(Move.user_id == user.id).order_by(Move.updated_at.desc()).limit(500)
     )).all()
     return [_move_response(move_item, opportunity) for move_item, opportunity in rows]
+
+
+async def _tracker_rows(db: AsyncSession, user: User, opportunity_id: str | None = None) -> list[TrackerItem]:
+    locks = select(Lock).where(Lock.user_id == user.id)
+    moves = select(Move).where(Move.user_id == user.id)
+    if opportunity_id:
+        locks, moves = locks.where(Lock.opportunity_id == opportunity_id), moves.where(Move.opportunity_id == opportunity_id)
+    lock_rows = {row.opportunity_id: row for row in (await db.scalars(locks.limit(1000))).all()}
+    move_rows = {row.opportunity_id: row for row in (await db.scalars(moves.limit(1000))).all()}
+    ids = set(lock_rows) | set(move_rows)
+    if not ids:
+        return []
+    opportunities = list((await db.scalars(select(Opportunity).where(Opportunity.id.in_(ids)))).all())
+    organisations = await load_organisations(db, opportunities)
+    now = datetime.now(timezone.utc)
+    items = [
+        tracker_lib.tracker_item(item, lock_rows.get(item.id), move_rows.get(item.id), organisations.get(item.organisation_id or ""), now)
+        for item in opportunities
+    ]
+    return sorted(items, key=tracker_lib.sort_key)
+
+
+@router.get("/tracker", response_model=TrackerResponse)
+async def tracker(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> TrackerResponse:
+    """Everything the Runner has Locked or Moved, deadline soonest first. No quota cost:
+    Lock and Move already required the opportunity to be admitted."""
+    items = await _tracker_rows(db, user)
+    return TrackerResponse(items=items, summary=tracker_lib.summarise(items))
+
+
+@router.patch("/trail/{opportunity_id}", response_model=TrackerItem)
+async def update_trail(opportunity_id: str, payload: TrailUpdate, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> TrackerItem:
+    """Partial update of an existing Move. No quota check: the Move exists, so it was admitted."""
+    move_item = await db.scalar(select(Move).where(Move.user_id == user.id, Move.opportunity_id == opportunity_id))
+    if not move_item:
+        raise HTTPException(status_code=404, detail="No Move for this opportunity")
+    sent = payload.model_fields_set
+    if "remind_at" in sent:
+        remind_at = tracker_lib.validate_remind_at(payload.remind_at)
+        if tracker_lib.aware(move_item.remind_at) != remind_at:
+            move_item.remind_at, move_item.reminder_sent_at = remind_at, None
+    if "checklist" in sent:
+        move_item.checklist = tracker_lib.merge_checklist(move_item.checklist, payload.checklist or [])
+    if "notes" in sent:
+        move_item.notes = (payload.notes or "").strip() or None
+    if "status" in sent and payload.status and payload.status != move_item.status:
+        move_item.status = payload.status
+        db.add(MoveStep(move_id=move_item.id, user_id=user.id, opportunity_id=opportunity_id, status=payload.status, notes=move_item.notes, created_at=datetime.now(timezone.utc)))
+    await db.commit()
+    [item] = await _tracker_rows(db, user, opportunity_id)
+    return item
 
 
 @router.get("/trail/{opportunity_id}/history", response_model=list[MoveStepResponse])

@@ -77,11 +77,107 @@ class MoveOpportunityBrief(BaseModel):
     share_code: str | None = None
 
 
+class ChecklistItem(BaseModel):
+    id: str
+    label: str
+    done: bool = False
+
+
+class ChecklistItemIn(BaseModel):
+    """A checklist item sent by the client. Omit `id` for a new item; the server assigns one."""
+
+    id: str | None = Field(default=None, max_length=40)
+    label: str = Field(min_length=1, max_length=120)
+    done: bool = False
+
+    @field_validator("label")
+    @classmethod
+    def _label_not_blank(cls, value: str) -> str:
+        value = " ".join(value.split())
+        if not value:
+            raise ValueError("Checklist items need a label")
+        return value
+
+
 class MoveResponse(MoveRequest):
     id: str
     opportunity_id: str
     updated_at: datetime | None = None
+    remind_at: datetime | None = None
+    checklist: list[ChecklistItem] = Field(default_factory=list)
     opportunity: MoveOpportunityBrief | None = None
+
+
+class TrailUpdate(BaseModel):
+    """PATCH /trail/{opportunity_id}: only the fields sent are changed. remind_at null clears it."""
+
+    status: str | None = Field(default=None, pattern="^(planned|started|submitted|landed|withdrawn)$")
+    notes: str | None = Field(default=None, max_length=2000)
+    remind_at: datetime | None = None
+    checklist: list[ChecklistItemIn] | None = Field(default=None, max_length=30)
+
+
+class TrackerOrganisation(BaseModel):
+    id: str
+    name: str
+    slug: str | None = None
+    logo_url: str | None = None
+    verified: bool = False
+
+
+class TrackerOpportunity(BaseModel):
+    id: str
+    title: str
+    category: str
+    location: str
+    deadline: datetime | None = None
+    application_url: str
+    share_code: str | None = None
+    status: str
+    organisation: TrackerOrganisation | None = None
+    source_name: str | None = None
+
+
+class TrackerMove(BaseModel):
+    id: str
+    status: str
+    notes: str | None = None
+    updated_at: datetime | None = None
+    remind_at: datetime | None = None
+    reminder_sent_at: datetime | None = None
+    checklist: list[ChecklistItem] = Field(default_factory=list)
+
+
+class TrackerItem(BaseModel):
+    opportunity: TrackerOpportunity
+    locked: bool
+    locked_at: datetime | None = None
+    move: TrackerMove | None = None
+    days_left: int | None = None
+    urgency: Literal["closed", "today", "this_week", "soon", "later", "none"]
+
+
+class TrackerNextDeadline(BaseModel):
+    opportunity_id: str
+    title: str
+    deadline: datetime
+
+
+class TrackerSummary(BaseModel):
+    locked: int = 0  # Locked but no Move yet
+    planned: int = 0
+    started: int = 0
+    submitted: int = 0
+    landed: int = 0
+    withdrawn: int = 0
+    active: int = 0  # planned + started + submitted
+    closing_this_week: int = 0
+    next_deadline: TrackerNextDeadline | None = None
+
+
+class TrackerResponse(BaseModel):
+    items: list[TrackerItem]
+    summary: TrackerSummary
 
 
 class MoveStepResponse(BaseModel):
