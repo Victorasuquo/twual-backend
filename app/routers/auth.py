@@ -268,11 +268,24 @@ def _google_error(code: str) -> RedirectResponse:
     return response
 
 
+def google_enabled() -> bool:
+    settings = get_settings()
+    return bool(settings.google_client_id and settings.google_client_secret)
+
+
+@router.get("/auth/providers")
+async def auth_providers(response: Response) -> dict[str, bool]:
+    """Which sign-in methods this deployment offers, so the UI never shows a dead button."""
+    response.headers["Cache-Control"] = "public, max-age=300"
+    return {"password": True, "google": google_enabled()}
+
+
 @router.get("/auth/google/start")
 async def google_start(redirect: str | None = None, db: AsyncSession = Depends(get_db)) -> RedirectResponse:
     settings = get_settings()
-    if not settings.google_client_id or not settings.google_client_secret:
-        raise HTTPException(status_code=503, detail="Google sign-in is not configured")
+    if not google_enabled():
+        # A browser navigation, not an API call: send the person back to a readable message.
+        return _google_error("google_unavailable")
     state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     db.add(OAuthState(state_hash=hash_token(state), nonce=nonce, redirect_to=safe_redirect_path(redirect), expires_at=_now() + OAUTH_STATE_TTL))
     await db.commit()

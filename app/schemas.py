@@ -558,9 +558,9 @@ class ReelResponse(BaseModel):
     id: str
     share_code: str
     provider: str
-    provider_video_id: str
+    provider_video_id: str | None = None  # withheld from logged-out previews
     embed_url: str | None = None
-    source_url: str
+    source_url: str | None = None
     thumbnail_url: str | None = None
     orientation: str
     title: str
@@ -569,6 +569,7 @@ class ReelResponse(BaseModel):
     organisation: ReelOrganisation | None = None
     opportunity: ReelOpportunity | None = None
     stats: ReelStats = Field(default_factory=ReelStats)
+    requires_sign_in: bool = False
 
 
 class ManagedReelResponse(ReelResponse):

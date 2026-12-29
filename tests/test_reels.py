@@ -243,13 +243,13 @@ def test_suspended_org_reels_hidden_and_cannot_post() -> None:
         run(client, suspend)
         assert client.get(f"{API}/reels/{reel['id']}").status_code == 404
         assert client.get(f"{API}/public/reels/{reel['share_code']}").status_code == 404
-        assert reel["id"] not in [item["id"] for item in client.get(f"{API}/reels?limit=30").json()["items"]]
+        assert reel["id"] not in [item["id"] for item in client.get(f"{API}/reels?limit=30", headers=h(token)).json()["items"]]
         assert client.post(f"{API}/sources/{org_id}/reels", headers=h(token), json={"url": yt()}).status_code == 403
 
 
 # --- feed ----------------------------------------------------------------------------------------
 
-def test_feed_pagination_anonymous_and_ranking_signed_in() -> None:
+def test_feed_requires_sign_in_paginates_and_ranks() -> None:
     with TestClient(app) as client:
         admin_token, _ = make_admin(client)
         tag = "gender-equality"  # profile interests must be taxonomy slugs
@@ -263,13 +263,15 @@ def test_feed_pagination_anonymous_and_ranking_signed_in() -> None:
                 (await db.get(Reel, reel_id)).published_at = at
             run(client, stamp)
         newest_first = list(reversed(ids))
+        assert client.get(f"{API}/reels").status_code == 401  # Reels are for signed-in Runners
+        browser, _ = register(client)  # no interests, nothing watched: pure recency
         seen, cursor = [], None
         for _ in range(3):
-            page = client.get(f"{API}/reels?limit=2" + (f"&cursor={cursor}" if cursor else "")).json()
+            page = client.get(f"{API}/reels?limit=2" + (f"&cursor={cursor}" if cursor else ""), headers=h(browser)).json()
             seen += [item["id"] for item in page["items"]]
             cursor = page["next_cursor"]
         assert seen[:5] == newest_first
-        assert client.get(f"{API}/reels?cursor=not-a-cursor").status_code == 400
+        assert client.get(f"{API}/reels?cursor=not-a-cursor", headers=h(browser)).status_code == 400
 
         token, _ = register(client)
         client.patch(f"{API}/me", headers=h(token), json={"interests": [tag]})
@@ -285,8 +287,7 @@ def test_feed_pagination_anonymous_and_ranking_signed_in() -> None:
         assert len(items) == len(set(items))
         assert items[0] == ids[1]  # interest match, unwatched
         assert items.index(watched) > items.index(ids[0])  # watched sinks below every unwatched reel
-        # An invalid token is treated as anonymous, not an error.
-        assert client.get(f"{API}/reels", headers=h("garbage")).status_code == 200
+        assert client.get(f"{API}/reels", headers=h("garbage")).status_code == 401
 
 
 def test_refresh_token_is_not_accepted_as_optional_auth() -> None:
@@ -294,8 +295,8 @@ def test_refresh_token_is_not_accepted_as_optional_auth() -> None:
         body = client.post(f"{API}/auth/register", json={"email": f"r-{uuid4()}@example.org", "full_name": "Ref Runner", "password": "password123", "accept_terms": True}).json()
         admin_token, _ = make_admin(client)
         reel = client.post(f"{API}/admin/reels", headers=h(admin_token), json={"url": yt()}).json()
-        # Using the refresh token without an anon id must not identify the user.
-        assert client.post(f"{API}/reels/{reel['id']}/watch", headers=h(body["refresh_token"]), json={"orientation": "portrait"}).status_code == 400
+        # A refresh token is not an access token.
+        assert client.post(f"{API}/reels/{reel['id']}/watch", headers=h(body["refresh_token"]), json={"orientation": "portrait"}).status_code == 401
 
 
 # --- watch tracking ------------------------------------------------------------------------------
@@ -311,40 +312,41 @@ def test_watch_session_heartbeat_rules() -> None:
     with TestClient(app) as client:
         admin_token, _ = make_admin(client)
         reel = client.post(f"{API}/admin/reels", headers=h(admin_token), json={"url": yt()}).json()
-        anon = f"anon-{uuid4().hex}"
-        assert client.post(f"{API}/reels/{reel['id']}/watch", json={"orientation": "portrait"}).status_code == 400
-        assert client.post(f"{API}/reels/{reel['id']}/watch", headers=h(anon="bad id!"), json={"orientation": "portrait"}).status_code == 400
-        session_id = client.post(f"{API}/reels/{reel['id']}/watch", headers=h(anon=anon), json={"orientation": "landscape", "device": "android"}).json()["session_id"]
+        viewer, _ = register(client)
+        other, _ = register(client)
+        assert client.post(f"{API}/reels/{reel['id']}/watch", json={"orientation": "portrait"}).status_code == 401
+        assert client.post(f"{API}/reels/{reel['id']}/watch", headers=h(anon=f"anon-{uuid4().hex}"), json={"orientation": "portrait"}).status_code == 401
+        session_id = client.post(f"{API}/reels/{reel['id']}/watch", headers=h(viewer), json={"orientation": "landscape", "device": "android"}).json()["session_id"]
         beat = f"{API}/watch/{session_id}/heartbeat"
-        first = client.post(beat, headers=h(anon=anon), json={"position": 1, "duration": 60, "playing": True})
+        first = client.post(beat, headers=h(viewer), json={"position": 1, "duration": 60, "playing": True})
         assert first.status_code == 200
-        assert client.post(beat, headers=h(anon=anon), json={"position": 2, "duration": 60, "playing": True}).status_code == 429
-        assert client.post(beat, headers=h(anon=f"other-{uuid4().hex}"), json={"position": 2, "duration": 60, "playing": True}).status_code == 404
+        assert client.post(beat, headers=h(viewer), json={"position": 2, "duration": 60, "playing": True}).status_code == 429
+        assert client.post(beat, headers=h(other), json={"position": 2, "duration": 60, "playing": True}).status_code == 404
         user_token, _ = register(client)
         assert client.post(beat, headers=h(user_token), json={"position": 2, "duration": 60, "playing": True}).status_code == 404
         _age_heartbeat(client, session_id, 5)
-        assert client.post(beat, headers=h(anon=anon), json={"position": 80, "duration": 60, "playing": True}).status_code == 422
-        ok = client.post(beat, headers=h(anon=anon), json={"position": 6, "duration": 60, "playing": True}).json()
+        assert client.post(beat, headers=h(viewer), json={"position": 80, "duration": 60, "playing": True}).status_code == 422
+        ok = client.post(beat, headers=h(viewer), json={"position": 6, "duration": 60, "playing": True}).json()
         assert 4.5 <= ok["seconds_watched"] - first.json()["seconds_watched"] <= 6
         _age_heartbeat(client, session_id, 120)
-        capped = client.post(beat, headers=h(anon=anon), json={"position": 20, "duration": 60, "playing": True}).json()
+        capped = client.post(beat, headers=h(viewer), json={"position": 20, "duration": 60, "playing": True}).json()
         assert capped["seconds_watched"] - ok["seconds_watched"] == pytest.approx(10, abs=0.1)
         _age_heartbeat(client, session_id, 5)
-        paused = client.post(beat, headers=h(anon=anon), json={"position": 20, "duration": 60, "playing": False}).json()
+        paused = client.post(beat, headers=h(viewer), json={"position": 20, "duration": 60, "playing": False}).json()
         assert paused["seconds_watched"] == capped["seconds_watched"]
         _age_heartbeat(client, session_id, 5)
-        done = client.post(beat, headers=h(anon=anon), json={"position": 55, "duration": 60, "playing": True}).json()
+        done = client.post(beat, headers=h(viewer), json={"position": 55, "duration": 60, "playing": True}).json()
         assert done["completed"] is True
         # Watching now and stats
         assert client.get(f"{API}/reels/{reel['id']}").json()["stats"] == {"views": 1, "watchers_now": 1}
         # sendBeacon-style text/plain end with identity in the body.
-        end = client.post(f"{API}/watch/{session_id}/end", content=json.dumps({"position": 58, "duration": 60, "anon_id": anon}), headers={"Content-Type": "text/plain"})
+        end = client.post(f"{API}/watch/{session_id}/end", content=json.dumps({"position": 58, "duration": 60, "access_token": viewer}), headers={"Content-Type": "text/plain"})
         assert end.status_code == 200 and end.json()["status"] == "ended"
-        assert client.post(f"{API}/watch/{session_id}/end", content="{}", headers={"Content-Type": "text/plain"}).status_code == 404
-        assert client.post(f"{API}/watch/{session_id}/end", content="not json", headers=h(anon=anon)).status_code == 422
-        assert client.post(f"{API}/watch/{session_id}/end", headers=h(anon=anon)).status_code == 200  # idempotent
+        assert client.post(f"{API}/watch/{session_id}/end", content="{}", headers={"Content-Type": "text/plain"}).status_code == 401  # no token: not signed in
+        assert client.post(f"{API}/watch/{session_id}/end", content="not json", headers=h(viewer)).status_code == 422
+        assert client.post(f"{API}/watch/{session_id}/end", headers=h(viewer)).status_code == 200  # idempotent
         _age_heartbeat(client, session_id, 5)
-        assert client.post(beat, headers=h(anon=anon), json={"position": 59, "duration": 60, "playing": True}).status_code == 409
+        assert client.post(beat, headers=h(viewer), json={"position": 59, "duration": 60, "playing": True}).status_code == 409
         assert client.get(f"{API}/reels/{reel['id']}").json()["stats"]["watchers_now"] == 0
 
 
@@ -354,7 +356,8 @@ def test_signed_in_session_and_beacon_token() -> None:
         reel = client.post(f"{API}/admin/reels", headers=h(admin_token), json={"url": yt()}).json()
         token, _ = register(client)
         session_id = client.post(f"{API}/reels/{reel['id']}/watch", headers=h(token), json={"orientation": "portrait"}).json()["session_id"]
-        assert client.post(f"{API}/watch/{session_id}/heartbeat", json={"position": 1, "duration": 30, "playing": True}).status_code == 404
+        assert client.post(f"{API}/watch/{session_id}/heartbeat", json={"position": 1, "duration": 30, "playing": True}).status_code == 401
+        assert client.post(f"{API}/watch/{session_id}/end", content="{}", headers={"Content-Type": "text/plain"}).status_code == 401
         assert client.post(f"{API}/watch/{session_id}/heartbeat", headers=h(token), json={"position": 1, "duration": 30, "playing": True}).status_code == 200
         end = client.post(f"{API}/watch/{session_id}/end", content=json.dumps({"access_token": token}), headers={"Content-Type": "text/plain"})
         assert end.status_code == 200
@@ -364,7 +367,9 @@ def test_instagram_open_external_counts_as_view_not_watch_time() -> None:
     with TestClient(app) as client:
         admin_token, _ = make_admin(client)
         reel = client.post(f"{API}/admin/reels", headers=h(admin_token), json={"url": f"https://www.instagram.com/reel/{uuid4().hex[:11]}/", "title": "IG reel"}).json()
-        opened = client.post(f"{API}/reels/{reel['id']}/open-external", headers=h(anon=f"anon-{uuid4().hex}"))
+        assert client.post(f"{API}/reels/{reel['id']}/open-external", headers=h(anon=f"anon-{uuid4().hex}")).status_code == 401
+        viewer, _ = register(client)
+        opened = client.post(f"{API}/reels/{reel['id']}/open-external", headers=h(viewer))
         assert opened.status_code == 201 and opened.json()["url"].startswith("https://www.instagram.com/reel/")
         stats = client.get(f"{API}/reels/{reel['id']}/viewers", headers=h(admin_token)).json()
         assert stats["views"] == 1 and stats["external_opens"] == 1 and stats["total_watch_seconds"] == 0 and stats["watchers_now"] == 0
@@ -382,12 +387,13 @@ def test_viewer_analytics_privacy() -> None:
         for token in (runner_token, staff_token):
             sid = client.post(f"{API}/reels/{reel['id']}/watch", headers=h(token), json={"orientation": "portrait"}).json()["session_id"]
             client.post(f"{API}/watch/{sid}/heartbeat", headers=h(token), json={"position": 3, "duration": 30, "playing": True})
-        client.post(f"{API}/reels/{reel['id']}/watch", headers=h(anon=f"anon-{uuid4().hex}"), json={"orientation": "portrait"})
+        third_token, third_id = register(client)
+        client.post(f"{API}/reels/{reel['id']}/watch", headers=h(third_token), json={"orientation": "portrait"})
 
         org_view = client.get(f"{API}/reels/{reel['id']}/viewers", headers=h(org_token)).json()
         assert org_view["views"] == 3 and org_view["unique_viewers"] == 3
         listed = {item["user_id"] for item in org_view["viewers"]}
-        assert runner_id in listed and staff_id not in listed and None in listed
+        assert runner_id in listed and third_id in listed and staff_id not in listed
         admin_view = client.get(f"{API}/reels/{reel['id']}/viewers", headers=h(admin_token)).json()
         assert staff_id in {item["user_id"] for item in admin_view["viewers"]}
         assert client.get(f"{API}/reels/{reel['id']}/viewers", headers=h(runner_token)).status_code == 403

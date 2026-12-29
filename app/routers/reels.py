@@ -35,9 +35,7 @@ from ..models import (
     WatchSession,
 )
 from ..reels import (
-    ANON_ID,
     EXTERNAL_OPEN_DEVICE,
-    anon_from_request,
     aware,
     build_reel_payloads,
     clean_tags,
@@ -322,7 +320,7 @@ def _interest_match(reel_tags: list, title: str, interests: list[str]) -> bool:
 
 
 @router.get("/reels", response_model=ReelFeedResponse)
-async def reel_feed(cursor: str | None = Query(default=None, max_length=400), limit: int = Query(default=10, ge=1, le=30), user: User | None = Depends(optional_user), db: AsyncSession = Depends(get_db)) -> ReelFeedResponse:
+async def reel_feed(cursor: str | None = Query(default=None, max_length=400), limit: int = Query(default=10, ge=1, le=30), user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> ReelFeedResponse:
     state = _decode_cursor(cursor) if cursor else None
     if user is None:
         query = visible_reels_query().order_by(Reel.published_at.desc(), Reel.id.desc()).limit(limit + 1)
@@ -381,13 +379,11 @@ def _owns(session: WatchSession, user: User | None, anon: str | None) -> bool:
 
 
 @router.post("/reels/{reel_id}/watch", status_code=201)
-async def start_watch(reel_id: str, payload: WatchStartRequest, request: Request, user: User | None = Depends(optional_user), db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+async def start_watch(reel_id: str, payload: WatchStartRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    """Reels are for signed-in Runners only, so every watch session belongs to a user."""
     reel = await _visible_reel(db, reel_id)
-    anon = anon_from_request(request)
-    if not user and not anon:
-        raise HTTPException(status_code=400, detail="Sign in or send an X-Twual-Anon header")
     now = utcnow()
-    session = WatchSession(reel_id=reel.id, user_id=user.id if user else None, anon_id=anon, started_at=now, last_heartbeat_at=now, orientation=payload.orientation, device=payload.device)
+    session = WatchSession(reel_id=reel.id, user_id=user.id, anon_id=None, started_at=now, last_heartbeat_at=now, orientation=payload.orientation, device=payload.device)
     db.add(session)
     await db.commit()
     return {"session_id": session.id}
@@ -413,8 +409,8 @@ def _credit(session: WatchSession, *, position: float, duration: float, playing:
 
 
 @router.post("/watch/{session_id}/heartbeat")
-async def watch_heartbeat(session_id: str, payload: WatchHeartbeatRequest, request: Request, user: User | None = Depends(optional_user), db: AsyncSession = Depends(get_db)) -> dict:
-    session = await _owned_session(db, session_id, user, anon_from_request(request))
+async def watch_heartbeat(session_id: str, payload: WatchHeartbeatRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict:
+    session = await _owned_session(db, session_id, user, None)
     if session.ended_at is not None:
         raise HTTPException(status_code=409, detail="Watch session has ended")
     if payload.position > payload.duration + POSITION_SLACK_SECONDS:
@@ -445,8 +441,9 @@ async def watch_end(session_id: str, request: Request, user: User | None = Depen
         raise HTTPException(status_code=422, detail="Invalid end payload") from exc
     if user is None and payload.access_token:
         user = await user_from_token(payload.access_token, db)
-    anon = anon_from_request(request) or (payload.anon_id if payload.anon_id and ANON_ID.match(payload.anon_id) else None)
-    session = await _owned_session(db, session_id, user, anon)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Sign in to watch Reels")
+    session = await _owned_session(db, session_id, user, None)
     if session.ended_at is None:
         now = utcnow()
         duration = payload.duration if payload.duration is not None else (session.duration or 0)
@@ -458,10 +455,10 @@ async def watch_end(session_id: str, request: Request, user: User | None = Depen
 
 
 @router.post("/reels/{reel_id}/open-external", status_code=201)
-async def open_external(reel_id: str, request: Request, user: User | None = Depends(optional_user), db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+async def open_external(reel_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict[str, str]:
     reel = await _visible_reel(db, reel_id)
     now = utcnow()
-    db.add(WatchSession(reel_id=reel.id, user_id=user.id if user else None, anon_id=anon_from_request(request), started_at=now, last_heartbeat_at=now, ended_at=now, seconds_watched=0.0, device=EXTERNAL_OPEN_DEVICE))
+    db.add(WatchSession(reel_id=reel.id, user_id=user.id, anon_id=None, started_at=now, last_heartbeat_at=now, ended_at=now, seconds_watched=0.0, device=EXTERNAL_OPEN_DEVICE))
     await db.commit()
     return {"status": "recorded", "url": reel.source_url}
 

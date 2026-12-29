@@ -95,9 +95,14 @@ def sign_in(client, google, **overrides) -> tuple[dict, dict]:
     return values, tokens.json()
 
 
-def test_start_requires_configuration(client, monkeypatch) -> None:
+def test_start_without_configuration_returns_the_person_to_a_readable_error(client, monkeypatch) -> None:
     monkeypatch.setattr(get_settings(), "google_client_id", "")
-    assert client.get("/api/v1/auth/google/start").status_code == 503
+    response = client.get("/api/v1/auth/google/start", follow_redirects=False)
+    assert response.status_code == 302 and response.headers["location"].endswith("/auth/callback#error=google_unavailable")
+    assert client.get("/api/v1/auth/providers").json() == {"password": True, "google": False}
+    monkeypatch.setattr(get_settings(), "google_client_id", "client-id")
+    monkeypatch.setattr(get_settings(), "google_client_secret", "secret")
+    assert client.get("/api/v1/auth/providers").json()["google"] is True
 
 
 def test_start_redirects_to_google_with_state_nonce_and_pkce(client, google) -> None:

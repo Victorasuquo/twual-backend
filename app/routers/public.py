@@ -178,10 +178,16 @@ async def public_opportunity(share_code: str, response: Response, user: User | N
 
 
 @router.get("/public/reels/{share_code}", response_model=ReelResponse)
-async def public_reel(share_code: str, response: Response, db: AsyncSession = Depends(get_db)) -> ReelResponse:
+async def public_reel(share_code: str, response: Response, user: User | None = Depends(optional_user), db: AsyncSession = Depends(get_db)) -> ReelResponse:
+    """Reels are for signed-in Runners. Logged out, a shared link is a preview (title, org,
+    thumbnail, so link previews still work) without the playable video or its source link."""
     reel = await _public_reel(db, share_code=share_code)
-    response.headers["Cache-Control"] = "public, max-age=60"
-    return await reel_payload(db, reel)
+    body = await reel_payload(db, reel)
+    if user is None:
+        response.headers["Cache-Control"] = "public, max-age=60"
+        return body.model_copy(update={"provider_video_id": None, "embed_url": None, "source_url": None, "requires_sign_in": True})
+    response.headers["Cache-Control"] = "private, no-store"
+    return body
 
 
 def _absolute(url: str | None) -> str | None:

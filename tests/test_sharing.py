@@ -167,3 +167,15 @@ def test_new_org_does_not_publish_the_creators_login_email() -> None:
     with TestClient(app) as client:
         token, _, org_id = make_org(client, verified=True)
         assert client.get(f"{API}/sources/{org_id}", headers=h(token)).json()["contact_email"] is None
+
+
+def test_shared_reel_is_a_preview_until_signed_in() -> None:
+    with TestClient(app) as client:
+        admin_token, _ = make_admin(client)
+        reel = client.post(f"{API}/admin/reels", headers=h(admin_token), json={"url": yt(), "title": "Fund tour"}).json()
+        preview = client.get(f"{API}/public/reels/{reel['share_code']}").json()
+        assert preview["title"] == "Fund tour" and preview["requires_sign_in"] is True
+        assert preview["provider_video_id"] is None and preview["source_url"] is None and preview["embed_url"] is None
+        viewer, _ = register(client)
+        full = client.get(f"{API}/public/reels/{reel['share_code']}", headers=h(viewer)).json()
+        assert full["provider_video_id"] and full["requires_sign_in"] is False
