@@ -25,6 +25,10 @@ case "$role" in
     shift
     exec python scripts/create_admin.py "$@"
     ;;
+  seed-reels)
+    shift
+    exec python scripts/seed_reels.py "$@"
+    ;;
   *)
     exec "$@"
     ;;
