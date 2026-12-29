@@ -34,6 +34,7 @@ from ..models import (
 )
 from ..orgs import (
     VERIFIED_LABEL,
+    audit,
     create_invitation,
     invitation_payload,
     is_publishable,
@@ -114,7 +115,7 @@ async def create_source(payload: OrganisationCreate, user: User = Depends(curren
     source = Organisation(
         name=payload.name.strip(), organisation_type=payload.organisation_type.strip(),
         website=str(payload.website) if payload.website else None, description=payload.description,
-        country=payload.country, contact_email=user.email.lower(), slug=await unique_slug(db, payload.name),
+        country=payload.country, contact_email=None, slug=await unique_slug(db, payload.name),
         status="pending", verification_tier="listed", verified=False, socials={},
     )
     db.add(source)
@@ -206,6 +207,7 @@ async def update_source(source_id: str, payload: OrganisationUpdate, user: User 
         raise HTTPException(status_code=422, detail="Name cannot be empty")
     if changes.get("slug") and changes["slug"] != source.slug and not await slug_available(db, changes["slug"], source.id):
         raise HTTPException(status_code=409, detail="That profile address is taken or reserved")
+    identity_before = (source.name, source.website, source.slug)
     for field, value in changes.items():
         if field == "slug" and not value:
             continue
@@ -220,6 +222,14 @@ async def update_source(source_id: str, payload: OrganisationUpdate, user: User 
         if field in {"name", "organisation_type"} and value is None:
             continue
         setattr(source, field, value)
+    if source.verified and (source.name, source.website, source.slug) != identity_before:
+        # The badge and auto-publish were granted to the old identity. Renaming must not carry
+        # them over, or a verified org could impersonate another one without review.
+        source.verified = False
+        source.verification_tier = "listed"
+        source.verified_at = None
+        db.add(OrganisationVerification(organisation_id=source.id, requested_tier="verified"))
+        audit(db, user, "identity_changed_unverified", source, {"before": list(identity_before)})
     await db.commit()
     await db.refresh(source)
     return org_payload(source, role)

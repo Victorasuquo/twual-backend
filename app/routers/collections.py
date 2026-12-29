@@ -59,7 +59,7 @@ def teaser_item(item: Opportunity) -> dict:
         "summary": summary if len(summary) <= TEASER_SUMMARY_CHARS else summary[:TEASER_SUMMARY_CHARS].rsplit(" ", 1)[0] + "…",
         "application_url": None, "source_url": None, "eligibility": {}, "benefits": [],
         "required_documents": [], "application_steps": [], "matched_factors": [], "missing_requirements": [],
-        "locked": True,
+        "share_code": None, "locked": True,
     })
     return payload
 

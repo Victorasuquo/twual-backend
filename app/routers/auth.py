@@ -14,7 +14,9 @@ from .. import google_oidc
 from ..config import get_settings
 from ..db import get_db
 from ..dependencies import current_user
-from ..middleware import check_email_limit, enforce_email_limit, record_email_failure
+from ..middleware import check_email_limit, client_ip, enforce_email_limit, record_email_failure
+
+LOGIN_ANY_IP_LIMIT = 50
 from ..models import ActionToken, OAuthState, RunnerProfile, User
 from ..notify import send_template
 from ..schemas import (
@@ -118,14 +120,19 @@ async def register(payload: RegisterRequest, db: AsyncSession = Depends(get_db))
 
 
 @router.post("/auth/login", response_model=TokenResponse)
-async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> TokenResponse:
+async def login(payload: LoginRequest, request: Request, db: AsyncSession = Depends(get_db)) -> TokenResponse:
     email = payload.email.lower()
-    await check_email_limit("login", email)
+    # Keyed on email+IP so a stranger cannot lock a Runner out by failing on purpose; the
+    # email-only budget is large and only stops guessing spread across many IPs.
+    ip_key = f"{email}|{client_ip(request)}"
+    await check_email_limit("login", ip_key)
+    await check_email_limit("login_any_ip", email, limit=LOGIN_ANY_IP_LIMIT)
     user = await db.scalar(select(User).where(User.email == email))
     # Always run one password hash so response time does not reveal whether the account exists.
     valid = verify_password_or_dummy(payload.password, user.password_hash if user else None)
     if not user or not valid or user.deleted_at is not None:
-        await record_email_failure("login", email)
+        await record_email_failure("login", ip_key)
+        await record_email_failure("login_any_ip", email)
         raise HTTPException(status_code=401, detail="Invalid email or password")
     promote_if_admin(user)
     await db.commit()
@@ -168,12 +175,17 @@ async def logout(user: User = Depends(current_user), db: AsyncSession = Depends(
 
 @router.post("/auth/change-password", response_model=TokenResponse)
 async def change_password(payload: ChangePasswordRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> TokenResponse:
-    """Change (or, for Google-only accounts, set) the password. Other sessions are signed out."""
-    if user.password_hash:
-        await check_email_limit("change_password", user.email)
-        if not payload.current_password or not verify_password(payload.current_password, user.password_hash):
-            await record_email_failure("change_password", user.email)
-            raise HTTPException(status_code=400, detail="Current password is incorrect")
+    """Change the password. Other sessions are signed out.
+
+    Google-only accounts have no current password to prove, so a stolen access token could
+    otherwise add a permanent password; they set one through the emailed reset link instead.
+    """
+    if not user.password_hash:
+        raise HTTPException(status_code=409, detail="Use the emailed link to set a password for a Google account")
+    await check_email_limit("change_password", user.email)
+    if not payload.current_password or not verify_password(payload.current_password, user.password_hash):
+        await record_email_failure("change_password", user.email)
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
     user.password_hash = hash_password(payload.new_password)
     user.token_version = int(user.token_version or 0) + 1
     await db.commit()

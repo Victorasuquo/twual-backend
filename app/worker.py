@@ -429,7 +429,7 @@ async def _send_weekly_digest(sessions: SessionFactory, now: datetime | None = N
                     picks = sorted(picks, key=lambda row: _closing_key(row[0]))
                 if not picks:
                     continue
-                items = [{"title": item.title, "org_name": org_name, "deadline": item.deadline, "link": _frontend(_opportunity_path(item))} for item, org_name in picks]
+                items = [{"title": item.title, "org_name": org_name, "deadline": item.deadline, "link": _frontend(f"/app?open={item.id}")} for item, org_name in picks]
                 created = await notify(
                     db, user, "weekly_digest", "Your top picks this week", f"{len(items)} verified opportunities picked for you: {', '.join(item['title'] for item in items[:3])}.",
                     dedupe_key=f"weekly_digest:{user.id}:{year}-W{week:02d}",

@@ -174,6 +174,8 @@ def validate_production_config(settings: Settings | None = None) -> None:
         raise RuntimeError("RATE_LIMIT_PER_MINUTE must be at least 10")
     if current.google_client_id and not current.google_client_secret:
         raise RuntimeError("GOOGLE_CLIENT_SECRET is required when GOOGLE_CLIENT_ID is set")
+    if not current.uses_sqlite and jwt_secret_is_weak(current.jwt_secret):
+        raise RuntimeError("A random JWT_SECRET of at least 64 characters is required outside SQLite development")
     remote_mode = current.is_production or current.require_remote_databases
     if not remote_mode:
         return
@@ -214,6 +216,6 @@ def configured_cors_origins(settings: Settings | None = None) -> list[str]:
     if current.is_development:
         # Local Vite origins are only ever allowed in development.
         values += ["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:5174", "http://127.0.0.1:5174"]
-    elif current.is_production:
+    else:
         values = [item for item in values if item.startswith("https://")]
     return list(dict.fromkeys(item.rstrip("/") for item in values if item))

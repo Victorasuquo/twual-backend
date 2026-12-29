@@ -90,9 +90,34 @@ async def _target_share_code(db: AsyncSession, target_type: str, target_id: str)
 
 
 # --- Sharing -----------------------------------------------------------------------------------
+async def _require_can_share_opportunity(db: AsyncSession, user: User | None, opportunity_id: str) -> None:
+    """A share link is a capability that opens one opportunity logged out, so only someone who can
+    already see it may mint one: an admin, a member of the owning organisation, a Pro Runner, or a
+    free Runner who has unlocked it (an OpportunityView row). Otherwise /share would be a way
+    around the daily quota for every locked teaser."""
+    from ..models import OpportunityView, OrganisationMembership
+    from ..quota import is_pro
+
+    if user is None:
+        raise HTTPException(status_code=401, detail="Sign in to share an opportunity")
+    if user.role == "admin" or await is_pro(db, user):
+        return
+    item, _ = await _public_opportunity(db, opportunity_id=opportunity_id)
+    org_id = await opportunity_organisation_id(db, item)
+    if org_id and await db.scalar(select(OrganisationMembership.id).where(
+        OrganisationMembership.organisation_id == org_id, OrganisationMembership.user_id == user.id,
+        OrganisationMembership.active.is_(True)).limit(1)):
+        return
+    if await db.scalar(select(OpportunityView.id).where(OpportunityView.user_id == user.id, OpportunityView.opportunity_id == opportunity_id).limit(1)):
+        return
+    raise HTTPException(status_code=402, detail="Unlock this opportunity before sharing it")
+
+
 
 @router.post("/share", status_code=201, response_model=ShareLinkResponse)
 async def create_share(payload: ShareCreate, user: User | None = Depends(optional_user), db: AsyncSession = Depends(get_db)) -> ShareLinkResponse:
+    if payload.target_type == "opportunity":
+        await _require_can_share_opportunity(db, user, payload.target_id)
     share_code = await _target_share_code(db, payload.target_type, payload.target_id)
     query = select(ShareLink).where(ShareLink.target_type == payload.target_type, ShareLink.target_id == payload.target_id)
     query = query.where(ShareLink.sharer_user_id == user.id if user else ShareLink.sharer_user_id.is_(None))
@@ -246,11 +271,12 @@ async def public_org_profile(slug: str, response: Response, db: AsyncSession = D
         visible_reels_query().where(Reel.organisation_id == org.id).order_by(Reel.published_at.desc()).limit(30)
     )).all()
     body = {key: value for key, value in org_payload(org).items() if key in PUBLIC_ORG_FIELDS}
-    body["opportunities"] = []
-    for item in opportunities:
-        card = opportunity_payload(item).model_dump(mode="json")
-        card.update({"fit_score": None, "fit_reason": None, "is_locked": False, "share_code": item.share_code})
-        body["opportunities"].append(card)
+    # Teaser cards only: the full listing (and its share code) costs a quota view in the app.
+    body["opportunities"] = [{
+        "id": item.id, "title": item.title, "category": item.category, "location": item.location,
+        "deadline": item.deadline.isoformat() if item.deadline else None,
+        "summary": _clip(item.summary or "", 160), "locked": True,
+    } for item in opportunities]
     body["reels"] = [reel.model_dump(mode="json") for reel in await build_reel_payloads(db, list(reels))]
     response.headers["Cache-Control"] = "public, max-age=120"
     return body

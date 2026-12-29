@@ -243,7 +243,7 @@ async def build_reel_payloads(db: AsyncSession, reels: list[Reel], response_cls:
     result = []
     for reel in reels:
         opp = opps.get(reel.opportunity_id or "")
-        opportunity = ReelOpportunity(id=opp.id, title=opp.title, share_code=opp.share_code, deadline=aware(opp.deadline), category=opp.category) if opp and opp.status == OpportunityStatus.PUBLISHED else None
+        opportunity = ReelOpportunity(id=opp.id, title=opp.title, deadline=aware(opp.deadline), category=opp.category) if opp and opp.status == OpportunityStatus.PUBLISHED else None
         result.append(response_cls(
             id=reel.id,
             share_code=reel.share_code,

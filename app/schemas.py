@@ -544,7 +544,7 @@ class ReelOrganisation(BaseModel):
 class ReelOpportunity(BaseModel):
     id: str
     title: str
-    share_code: str
+    share_code: str | None = None  # never sent: opening the opportunity counts against the quota
     deadline: datetime | None = None
     category: str
 

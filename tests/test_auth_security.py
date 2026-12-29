@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import os
+import secrets
 import time
 from types import SimpleNamespace
 from uuid import uuid4
@@ -307,7 +308,9 @@ def test_app_env_must_be_explicit_for_real_databases(monkeypatch) -> None:
     implicit = Settings(_env_file=None, database_url="postgresql://user:pass@db.example.com/twual")
     with pytest.raises(RuntimeError, match="APP_ENV must be set explicitly"):
         validate_production_config(implicit)
-    validate_production_config(Settings(_env_file=None, app_env="development", database_url="postgresql://user:pass@db.example.com/twual"))
+    with pytest.raises(RuntimeError, match="JWT_SECRET"):  # weak secret is fatal on any real database
+        validate_production_config(Settings(_env_file=None, app_env="staging", database_url="postgresql://user:pass@db.example.com/twual"))
+    validate_production_config(Settings(_env_file=None, app_env="development", database_url="postgresql://user:pass@db.example.com/twual", jwt_secret=secrets.token_urlsafe(64)))
     validate_production_config(Settings(_env_file=None))  # SQLite with the default env is fine
     with pytest.raises(RuntimeError, match="EXPOSE_DEV_TOKENS"):
         validate_production_config(Settings(_env_file=None, app_env="staging", database_url="postgresql://u:p@h/db", expose_dev_tokens=True))
@@ -525,3 +528,35 @@ def test_jwt_iat_is_recent(client) -> None:
     body = register(client, email())
     claims = jwt.decode(body["refresh_token"], options={"verify_signature": False})
     assert claims["type"] == "refresh" and abs(claims["iat"] - time.time()) < 60
+
+
+def test_failed_logins_from_one_ip_do_not_lock_out_the_owner_elsewhere(client, settings, monkeypatch) -> None:
+    fake = FakeRedis()
+    monkeypatch.setattr(middleware, "redis_client", lambda: fake)
+    settings.set(rate_limit_enabled=True, auth_rate_limit_per_minute=1000, rate_limit_per_minute=1000, forwarded_allow_ips="*")
+    address = email()
+    register(client, address)
+    attacker = {"X-Forwarded-For": "203.0.113.66"}
+    for _ in range(5):
+        assert client.post("/api/v1/auth/login", headers=attacker, json={"email": address, "password": "wrong-password"}).status_code == 401
+    assert client.post("/api/v1/auth/login", headers=attacker, json={"email": address, "password": PASSWORD}).status_code == 429
+    owner = client.post("/api/v1/auth/login", headers={"X-Forwarded-For": "198.51.100.20"}, json={"email": address, "password": PASSWORD})
+    assert owner.status_code == 200
+
+
+def test_google_only_account_cannot_set_a_password_with_just_an_access_token(client) -> None:
+    from app.db import SessionLocal
+    from app.models import User
+
+    address = email()
+    tokens = register(client, address)
+    access = tokens["access_token"] if isinstance(tokens, dict) else tokens
+
+    async def drop_password():
+        async with SessionLocal() as db:
+            user = await db.scalar(select(User).where(User.email == address))
+            user.password_hash = None
+            await db.commit()
+    client.portal.call(drop_password)
+    response = client.post("/api/v1/auth/change-password", headers=bearer(access), json={"new_password": "brand-new-pass-1"})
+    assert response.status_code == 409

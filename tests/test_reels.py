@@ -210,7 +210,8 @@ def test_intake_permissions_and_validation() -> None:
         own = make_opportunity(client, org_id)
         url = yt()
         linked = client.post(f"{API}/sources/{org_id}/reels", headers=h(token), json={"url": url, "opportunity_id": own.id})
-        assert linked.status_code == 201 and linked.json()["opportunity"]["share_code"] == own.share_code
+        assert linked.status_code == 201 and linked.json()["opportunity"]["id"] == own.id
+        assert linked.json()["opportunity"]["share_code"] is None  # opening it goes through the quota
         assert client.post(f"{API}/sources/{org_id}/reels", headers=h(token), json={"url": url}).status_code == 409
         # Other org cannot edit or delete this org's reel through its own path.
         assert client.patch(f"{API}/sources/{other_org}/reels/{linked.json()['id']}", headers=h(token), json={"title": "x y"}).status_code == 403

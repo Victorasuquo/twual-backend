@@ -17,7 +17,8 @@ def test_public_org_profile_lists_open_opportunities_and_reels() -> None:
         assert body["slug"] == slug and body["verified"] is True
         ids = [item["id"] for item in body["opportunities"]]
         assert published.id in ids and draft.id not in ids
-        assert all(item["fit_score"] is None and item["share_code"] for item in body["opportunities"])
+        # Logged-out profile cards are teasers: no application link, no share code.
+        assert all(item["locked"] and "share_code" not in item and "application_url" not in item for item in body["opportunities"])
         assert [item["id"] for item in body["reels"]] == [reel["id"]]
 
 

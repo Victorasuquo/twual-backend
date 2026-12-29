@@ -33,16 +33,17 @@ def isolate(monkeypatch):
 
 def test_share_opportunity_logged_out_flow() -> None:
     with TestClient(app) as client:
-        _, _, org_id = make_org(client, verified=True)
+        owner_token, _, org_id = make_org(client, verified=True)
         item = make_opportunity(client, org_id)
-        created = client.post(f"{API}/share", json={"target_type": "opportunity", "target_id": item.id, "channel": "whatsapp"})
+        assert client.post(f"{API}/share", json={"target_type": "opportunity", "target_id": item.id}).status_code == 401
+        created = client.post(f"{API}/share", headers=h(owner_token), json={"target_type": "opportunity", "target_id": item.id, "channel": "whatsapp"})
         assert created.status_code == 201
         body = created.json()
         frontend = get_settings().frontend_url.rstrip("/")
         assert body["url"] == f"{frontend}/s/{body['code']}"
         assert body["target_url"] == f"{frontend}/o/{item.share_code}"
-        again = client.post(f"{API}/share", json={"target_type": "opportunity", "target_id": item.id, "channel": "whatsapp"}).json()
-        assert again["code"] == body["code"]  # anonymous shares reuse one link per channel
+        again = client.post(f"{API}/share", headers=h(owner_token), json={"target_type": "opportunity", "target_id": item.id, "channel": "whatsapp"}).json()
+        assert again["code"] == body["code"]  # one link per sharer and channel
 
         async def events(db):
             return list((await db.scalars(select(OpportunityEvent).where(OpportunityEvent.opportunity_id == item.id, OpportunityEvent.event_type == "share"))).all())
@@ -94,11 +95,12 @@ def test_unpublished_and_suspended_are_not_public() -> None:
     with TestClient(app) as client:
         draft = make_opportunity(client, status=OpportunityStatus.DRAFT)
         assert client.get(f"{API}/public/opportunities/{draft.share_code}").status_code == 404
-        assert client.post(f"{API}/share", json={"target_type": "opportunity", "target_id": draft.id}).status_code == 404
+        admin_token, _ = make_admin(client)
+        assert client.post(f"{API}/share", headers=h(admin_token), json={"target_type": "opportunity", "target_id": draft.id}).status_code == 404
         assert client.get(f"{API}/public/og/{draft.share_code}?kind=opportunity").status_code == 404
         _, _, org_id = make_org(client, verified=True)
         item = make_opportunity(client, org_id)
-        code = client.post(f"{API}/share", json={"target_type": "opportunity", "target_id": item.id}).json()["code"]
+        code = client.post(f"{API}/share", headers=h(admin_token), json={"target_type": "opportunity", "target_id": item.id}).json()["code"]
 
         async def suspend(db):
             (await db.get(Organisation, org_id)).status = "suspended"
@@ -129,3 +131,39 @@ def test_share_reel_and_public_reel() -> None:
         assert og["image"].startswith("https://") and og["target_type"] == "reel" and "Apply before Friday" in og["description"]
         assert client.get(f"{API}/public/reels/{pending['share_code']}").status_code == 404
         assert client.get(f"{API}/public/og/{uuid4().hex[:8]}").status_code == 404
+
+
+def test_free_runner_cannot_share_a_locked_opportunity_until_unlocked(monkeypatch) -> None:
+    with TestClient(app) as client:
+        _, _, org_id = make_org(client, verified=True)
+        item = make_opportunity(client, org_id)
+        token, user_id = register(client)
+        share = {"target_type": "opportunity", "target_id": item.id}
+        assert client.post(f"{API}/share", headers=h(token), json=share).status_code == 402
+
+        async def unlock(db):
+            from app.models import User as UserModel
+            from app.quota import admit
+            await admit(db, await db.get(UserModel, user_id), [item.id], "detail")
+        run(client, unlock)
+        created = client.post(f"{API}/share", headers=h(token), json=share)
+        assert created.status_code == 201 and created.json()["share_code"] == item.share_code
+
+
+def test_renaming_a_verified_org_removes_verification() -> None:
+    with TestClient(app) as client:
+        token, _, org_id = make_org(client, verified=True)
+        renamed = client.patch(f"{API}/sources/{org_id}", headers=h(token), json={"name": "Federal Scholarship Board"})
+        assert renamed.status_code == 200 and renamed.json()["verified"] is False
+        assert renamed.json()["verification_tier"] == "listed"
+        assert client.get(f"{API}/sources/{org_id}", headers=h(token)).json()["verification_status"] == "pending"
+        # Non-identity edits on a verified org keep the badge.
+        token2, _, org2 = make_org(client, verified=True)
+        kept = client.patch(f"{API}/sources/{org2}", headers=h(token2), json={"description": "We fund research."})
+        assert kept.json()["verified"] is True
+
+
+def test_new_org_does_not_publish_the_creators_login_email() -> None:
+    with TestClient(app) as client:
+        token, _, org_id = make_org(client, verified=True)
+        assert client.get(f"{API}/sources/{org_id}", headers=h(token)).json()["contact_email"] is None
