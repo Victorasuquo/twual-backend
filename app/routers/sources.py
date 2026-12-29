@@ -427,12 +427,32 @@ async def submit_source_opportunity(source_id: str, opportunity_id: str, user: U
 @router.get("/sources/{source_id}/analytics")
 async def source_analytics(source_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict:
     await org_access(db, source_id, user, {"owner", "admin", "analyst"})
-    rows = await db.execute(select(OpportunityEvent.event_type, OpportunityEvent.opportunity_id).where(OpportunityEvent.organisation_id == source_id))
+    from sqlalchemy import distinct
+
+    from ..models import OpportunityView
+
+    rows = await db.execute(
+        select(OpportunityEvent.event_type, OpportunityEvent.opportunity_id, func.count())
+        .where(OpportunityEvent.organisation_id == source_id)
+        .group_by(OpportunityEvent.event_type, OpportunityEvent.opportunity_id)
+    )
     totals: dict[str, int] = {}
     by_opportunity: dict[str, dict[str, int]] = {}
-    for event_type, opportunity_id in rows.all():
-        totals[event_type] = totals.get(event_type, 0) + 1
-        by_opportunity.setdefault(opportunity_id, {})[event_type] = by_opportunity.setdefault(opportunity_id, {}).get(event_type, 0) + 1
+    for event_type, opportunity_id, count in rows.all():
+        totals[event_type] = totals.get(event_type, 0) + count
+        by_opportunity.setdefault(opportunity_id, {})[event_type] = count
+    org_opportunities = select(Opportunity.id).where(Opportunity.organisation_id == source_id)
+    view_rows = await db.execute(
+        select(OpportunityView.opportunity_id, func.count(), func.count(distinct(OpportunityView.user_id)))
+        .where(OpportunityView.opportunity_id.in_(org_opportunities))
+        .group_by(OpportunityView.opportunity_id)
+    )
+    for opportunity_id, views, unique in view_rows.all():
+        by_opportunity.setdefault(opportunity_id, {}).update({"views": views, "unique_viewers": unique})
+    totals["views"] = totals.get("views", 0) + sum(item.get("views", 0) for item in by_opportunity.values())
+    totals["unique_viewers"] = await db.scalar(
+        select(func.count(distinct(OpportunityView.user_id))).where(OpportunityView.opportunity_id.in_(org_opportunities))
+    ) or 0
     return {"organisation_id": source_id, "totals": totals, "by_opportunity": by_opportunity}
 
 

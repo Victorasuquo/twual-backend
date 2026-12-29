@@ -202,3 +202,55 @@ async def public_site_metrics(response: Response, db: AsyncSession = Depends(get
     data = await site_metrics(db)
     response.headers["Cache-Control"] = "public, max-age=3600, stale-while-revalidate=86400" if data["lines"] else "public, max-age=300"
     return SiteMetricsResponse(**data)
+
+
+# --- Public organisation profile ------------------------------------------------------------------
+SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,119}$")
+PUBLIC_ORG_FIELDS = (
+    "id", "slug", "name", "organisation_type", "description", "website", "country", "contact_email",
+    "socials", "logo_url", "banner_url", "verified", "verification_tier", "status", "verified_at", "created_at",
+)
+
+
+@router.get("/public/orgs/{slug}")
+async def public_org_profile(slug: str, response: Response, db: AsyncSession = Depends(get_db)) -> dict:
+    """Logged-out organisation profile: public fields, open opportunities and published reels.
+
+    Pending, rejected and suspended organisations are not public (404), so an org only gets a
+    public page once Trustcore has accepted it.
+    """
+    from datetime import datetime, timezone
+
+    from sqlalchemy import or_
+
+    from ..models import OpportunitySubmission
+    from ..orgs import org_payload
+    from ..reels import build_reel_payloads
+
+    if not SLUG.match(slug):
+        raise _not_found("Organisation not found")
+    org = await db.scalar(select(Organisation).where(Organisation.slug == slug))
+    if not org or org.status != "active":
+        raise _not_found("Organisation not found")
+    now = datetime.now(timezone.utc)
+    submitted = select(OpportunitySubmission.opportunity_id).where(OpportunitySubmission.organisation_id == org.id)
+    opportunities = (await db.scalars(
+        select(Opportunity)
+        .where(Opportunity.status == OpportunityStatus.PUBLISHED)
+        .where(or_(Opportunity.organisation_id == org.id, Opportunity.id.in_(submitted)))
+        .where(or_(Opportunity.deadline.is_(None), Opportunity.deadline > now))
+        .order_by(Opportunity.deadline.is_(None), Opportunity.deadline, Opportunity.created_at.desc())
+        .limit(60)
+    )).all()
+    reels = (await db.scalars(
+        visible_reels_query().where(Reel.organisation_id == org.id).order_by(Reel.published_at.desc()).limit(30)
+    )).all()
+    body = {key: value for key, value in org_payload(org).items() if key in PUBLIC_ORG_FIELDS}
+    body["opportunities"] = []
+    for item in opportunities:
+        card = opportunity_payload(item).model_dump(mode="json")
+        card.update({"fit_score": None, "fit_reason": None, "is_locked": False, "share_code": item.share_code})
+        body["opportunities"].append(card)
+    body["reels"] = [reel.model_dump(mode="json") for reel in await build_reel_payloads(db, list(reels))]
+    response.headers["Cache-Control"] = "public, max-age=120"
+    return body
