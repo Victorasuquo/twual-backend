@@ -6,8 +6,10 @@ ranks with it and `cv_parse` matches CV text to it. Values are stored on the pro
 
 from __future__ import annotations
 
+import json
 import re
 from functools import lru_cache
+from pathlib import Path
 
 
 def slugify(value: str) -> str:
@@ -87,12 +89,17 @@ EDUCATION_LEVELS: list[dict[str, str]] = [
     {"slug": "none", "label": "No formal qualification"},
 ]
 
-NIGERIAN_STATES = [
-    "Abia", "Adamawa", "Akwa Ibom", "Anambra", "Bauchi", "Bayelsa", "Benue", "Borno", "Cross River",
-    "Delta", "Ebonyi", "Edo", "Ekiti", "Enugu", "FCT Abuja", "Gombe", "Imo", "Jigawa", "Kaduna",
-    "Kano", "Katsina", "Kebbi", "Kogi", "Kwara", "Lagos", "Nasarawa", "Niger", "Ogun", "Ondo",
-    "Osun", "Oyo", "Plateau", "Rivers", "Sokoto", "Taraba", "Yobe", "Zamfara",
+# Every country (ISO 3166-1) with its top-level states/regions (ISO 3166-2), generated once into
+# app/data/countries.json. Nigeria keeps Twual's own state names ("FCT Abuja") so saved profiles match.
+_COUNTRY_DATA: list[dict] = json.loads((Path(__file__).parent / "data" / "countries.json").read_text("utf-8"))["countries"]
+COUNTRIES: list[dict] = [
+    {"code": row["code"], "name": row["name"], "region_label": row["region_label"], "has_regions": bool(row["regions"])}
+    for row in _COUNTRY_DATA
 ]
+COUNTRY_REGIONS: dict[str, list[str]] = {row["code"]: row["regions"] for row in _COUNTRY_DATA}
+COUNTRY_BY_NAME: dict[str, dict] = {row["name"].lower(): row for row in COUNTRIES}
+
+NIGERIAN_STATES = COUNTRY_REGIONS["NG"]
 LOCATIONS: list[dict[str, str]] = [
     *({"slug": slugify(state), "label": state, "kind": "state"} for state in NIGERIAN_STATES),
     {"slug": "remote", "label": "Anywhere / Remote", "kind": "scope"},
@@ -100,23 +107,43 @@ LOCATIONS: list[dict[str, str]] = [
     {"slug": "worldwide", "label": "Worldwide", "kind": "scope"},
 ]
 
-NATIONALITIES = [
-    "Nigerian", "Ghanaian", "Kenyan", "South African", "Cameroonian", "Beninese", "Togolese",
-    "Ivorian", "Senegalese", "Ugandan", "Tanzanian", "Rwandan", "Ethiopian", "Egyptian", "Zambian",
-    "Zimbabwean", "Other",
-]
-# Nationality adjective -> country name, for matching eligibility lists such as ["Nigeria", "Ghana"].
+# Nationality is stored as a country name ("Nigeria"). Older profiles stored an adjective ("Nigerian");
+# both resolve to the same country.
+NATIONALITIES = [row["name"] for row in COUNTRIES]
 NATIONALITY_COUNTRY = {
     "nigerian": "nigeria", "ghanaian": "ghana", "kenyan": "kenya", "south african": "south africa",
-    "cameroonian": "cameroon", "beninese": "benin", "togolese": "togo", "ivorian": "cote d'ivoire",
+    "cameroonian": "cameroon", "beninese": "benin", "togolese": "togo", "ivorian": "côte d'ivoire",
     "senegalese": "senegal", "ugandan": "uganda", "tanzanian": "tanzania", "rwandan": "rwanda",
     "ethiopian": "ethiopia", "egyptian": "egypt", "zambian": "zambia", "zimbabwean": "zimbabwe",
+    "cote d'ivoire": "côte d'ivoire", "ivory coast": "côte d'ivoire", "drc": "dr congo",
+    "democratic republic of the congo": "dr congo", "uk": "united kingdom", "usa": "united states",
+    "us": "united states", "united states of america": "united states",
 }
-AFRICAN_COUNTRIES = set(NATIONALITY_COUNTRY.values()) | {
-    "algeria", "angola", "botswana", "burkina faso", "burundi", "chad", "congo", "gabon", "gambia",
-    "guinea", "liberia", "libya", "madagascar", "malawi", "mali", "mauritania", "mauritius", "morocco",
-    "mozambique", "namibia", "niger", "sierra leone", "somalia", "sudan", "south sudan", "tunisia",
+LEGACY_NATIONALITIES = {
+    "Nigerian": "Nigeria", "Ghanaian": "Ghana", "Kenyan": "Kenya", "South African": "South Africa",
+    "Cameroonian": "Cameroon", "Beninese": "Benin", "Togolese": "Togo", "Ivorian": "Côte d'Ivoire",
+    "Senegalese": "Senegal", "Ugandan": "Uganda", "Tanzanian": "Tanzania", "Rwandan": "Rwanda",
+    "Ethiopian": "Ethiopia", "Egyptian": "Egypt", "Zambian": "Zambia", "Zimbabwean": "Zimbabwe",
 }
+_AFRICA_CODES = {
+    "DZ", "AO", "BJ", "BW", "BF", "BI", "CV", "CM", "CF", "TD", "KM", "CG", "CD", "CI", "DJ", "EG", "GQ", "ER",
+    "SZ", "ET", "GA", "GM", "GH", "GN", "GW", "KE", "LS", "LR", "LY", "MG", "MW", "ML", "MR", "MU", "MA", "MZ",
+    "NA", "NE", "NG", "RW", "ST", "SN", "SC", "SL", "SO", "ZA", "SS", "SD", "TZ", "TG", "TN", "UG", "ZM", "ZW",
+    "EH", "RE", "YT", "SH",
+}
+AFRICAN_COUNTRIES = {row["name"].lower() for row in COUNTRIES if row["code"] in _AFRICA_CODES} | {
+    "cote d'ivoire", "ivory coast", "congo", "drc", "democratic republic of the congo", "swaziland",
+    "cape verde", "western sahara",
+}
+
+
+def regions(code: str) -> dict | None:
+    """The states/regions of one country, by ISO alpha-2 code; None for an unknown code."""
+    key = code.strip().upper()
+    if key not in COUNTRY_REGIONS:
+        return None
+    row = next(item for item in COUNTRIES if item["code"] == key)
+    return {**row, "regions": COUNTRY_REGIONS[key]}
 
 
 @lru_cache
@@ -192,4 +219,6 @@ def as_dict() -> dict:
         "education_levels": EDUCATION_LEVELS,
         "locations": LOCATIONS,
         "nationalities": NATIONALITIES,
+        "countries": COUNTRIES,
+        "legacy_nationalities": LEGACY_NATIONALITIES,
     }

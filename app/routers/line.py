@@ -5,6 +5,7 @@ from fastapi import (
     Depends,
     HTTPException,
     Query,
+    Response,
 )
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, or_, select
@@ -107,6 +108,16 @@ async def may_engage(db: AsyncSession, user: User, opportunity_id: str) -> bool:
 async def get_taxonomy() -> dict:
     """Canonical categories, interest tags, stages, education levels and locations. Public."""
     return taxonomy.as_dict()
+
+
+@router.get("/taxonomy/countries/{code}/regions")
+async def get_country_regions(code: str, response: Response) -> dict:
+    """States/regions of one country (ISO 3166-2 top level), for the onboarding location picker."""
+    result = taxonomy.regions(code)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Unknown country code")
+    response.headers["Cache-Control"] = "public, max-age=86400"
+    return result
 
 
 @router.get("/line", response_model=LineResponse)
