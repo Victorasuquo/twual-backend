@@ -10,31 +10,23 @@ from fastapi import (
     HTTPException,
     UploadFile,
 )
-from sqlalchemy import delete, select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import cv_parse
+from ..accounts import avatar_for, erase_user
 from ..db import get_db
 from ..dependencies import current_user
 from ..malware import scan_upload
 from ..models import (
-    ActionToken,
     EmailPreference,
-    Entitlement,
     Lock,
     Move,
     MoveStep,
-    Notification,
-    OAuthState,
     OpportunityFeedback,
-    OpportunityView,
-    OrganisationMembership,
     Resume,
     RunnerProfile,
-    ShareLink,
-    TrustReport,
     User,
-    WatchSession,
 )
 from ..schemas import (
     AccountDeletionRequest,
@@ -67,7 +59,8 @@ async def me(user: User = Depends(current_user), db: AsyncSession = Depends(get_
         "full_name": user.full_name,
         "role": user.role,
         "email_verified": bool(user.email_verified),
-        "avatar_url": user.avatar_url,
+        "avatar_url": avatar_for(user),
+        "bio": user.bio,
         "has_password": bool(user.password_hash),
         "google_linked": bool(user.google_sub),
         "profile": profile_payload(profile),
@@ -243,19 +236,5 @@ async def export_account_data(user: User = Depends(current_user), db: AsyncSessi
 @router.delete("/me", status_code=204)
 async def delete_account(payload: AccountDeletionRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> None:
     """Redact personal data while retaining minimum financial/audit records."""
-    await db.execute(delete(MoveStep).where(MoveStep.user_id == user.id))
-    for model in (ActionToken, Resume, RunnerProfile, Lock, Move, OpportunityFeedback, OpportunityView, EmailPreference, Entitlement, Notification, OAuthState):
-        await db.execute(delete(model).where(model.user_id == user.id))
-    await db.execute(delete(TrustReport).where(TrustReport.user_id == user.id))
-    await db.execute(delete(OrganisationMembership).where(OrganisationMembership.user_id == user.id))
-    await db.execute(update(WatchSession).where(WatchSession.user_id == user.id).values(user_id=None))
-    await db.execute(update(ShareLink).where(ShareLink.sharer_user_id == user.id).values(sharer_user_id=None))
-    user.email = f"deleted-{user.id}@redacted.twual"
-    user.full_name = "Deleted Runner"
-    user.password_hash = None
-    user.google_sub = None
-    user.avatar_url = None
-    user.email_verified = False
-    user.token_version = (user.token_version or 0) + 1
-    user.deleted_at = datetime.now(timezone.utc)
+    await erase_user(db, user)
     await db.commit()

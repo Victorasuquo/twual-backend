@@ -72,7 +72,7 @@ router = APIRouter()
 MAX_OWNED_ORGANISATIONS = 5
 MANAGER_ROLES = {"owner", "admin"}
 EDITOR_ROLES = {"owner", "admin", "editor"}
-PUBLIC_MEDIA_PREFIXES = ("orgs/",)
+PUBLIC_MEDIA_PREFIXES = ("orgs/", "avatars/")
 PUBLIC_MEDIA_TYPES = {"webp": "image/webp", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg"}
 
 

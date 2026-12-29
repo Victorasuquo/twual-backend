@@ -64,6 +64,36 @@ async def init_db() -> None:
 
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
+        if connection.dialect.name == "sqlite":
+            await connection.run_sync(_add_missing_sqlite_columns)
+
+
+def _add_missing_sqlite_columns(connection) -> None:
+    """Development only (SQLite + create_all): add columns the models gained since the local database
+    was created. create_all never alters existing tables, so an old ./twual.db would otherwise fail
+    with "no such column". Staging and production use Alembic migrations, never this."""
+    import logging
+
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(connection)
+    for table in Base.metadata.sorted_tables:
+        existing = {column["name"] for column in inspector.get_columns(table.name)}
+        for column in table.columns:
+            if column.name in existing:
+                continue
+            ddl = column.type.compile(dialect=connection.dialect)
+            default = column.server_default.arg if column.server_default is not None else None
+            default_sql = default.text if hasattr(default, "text") else (f"'{default}'" if isinstance(default, str) else None)
+            if not column.nullable and default_sql is None:
+                logging.getLogger("twual.db").warning("dev_schema_column_skipped %s.%s (NOT NULL without default)", table.name, column.name)
+                continue
+            clause = f" NOT NULL DEFAULT {default_sql}" if not column.nullable else (f" DEFAULT {default_sql}" if default_sql else "")
+            connection.execute(text(f'ALTER TABLE "{table.name}" ADD COLUMN "{column.name}" {ddl}{clause}'))
+            logging.getLogger("twual.db").warning("dev_schema_column_added %s.%s", table.name, column.name)
+        for index in table.indexes:
+            if index.name not in {item["name"] for item in inspector.get_indexes(table.name)}:
+                index.create(connection, checkfirst=True)
 
 
 async def database_ready() -> bool:

@@ -1,4 +1,4 @@
-# Full local stack that mirrors production: Postgres, Redis, ClamAV, API, worker, beat.
+# Full local stack that mirrors production: Postgres, MongoDB, Redis, ClamAV, API, worker, beat.
 # cp .env.example .env, then: docker compose up --build
 # Production runs on AWS (see docs/deploy-aws.md); this file is for local and CI smoke tests only.
 x-app: &app
@@ -7,10 +7,12 @@ x-app: &app
   environment:
     DATABASE_URL: postgresql://twual:twual@postgres:5432/twual
     REDIS_URL: redis://redis:6379/0
+    MONGODB_URL: mongodb://mongo:27017/?directConnection=true
     CLAMAV_HOST: clamav
   depends_on:
     postgres: { condition: service_healthy }
     redis: { condition: service_healthy }
+    mongo: { condition: service_healthy }
 
 services:
   migrate:
@@ -39,6 +41,11 @@ services:
     environment: { POSTGRES_USER: twual, POSTGRES_PASSWORD: twual, POSTGRES_DB: twual }
     healthcheck: { test: ["CMD", "pg_isready", "-U", "twual"], interval: 5s, timeout: 5s, retries: 10 }
     volumes: [pgdata:/var/lib/postgresql/data]
+  mongo:
+    # No host port: keeps clear of any other MongoDB already on localhost:27017.
+    image: mongo:7
+    healthcheck: { test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"], interval: 5s, timeout: 5s, retries: 12 }
+    volumes: [mongodata:/data/db]
   redis:
     image: redis:7-alpine
     healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 5s, timeout: 5s, retries: 10 }
@@ -48,3 +55,4 @@ services:
 
 volumes:
   pgdata:
+  mongodata:

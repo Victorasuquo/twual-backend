@@ -28,6 +28,7 @@ MAX_PIXELS = 40_000_000
 # kind -> (minimum width, minimum height, output width, output height)
 IMAGE_SPECS = {
     "logo": (128, 128, 512, 512),
+    "avatar": (96, 96, 400, 400),
     "banner": (1200, 300, 1600, 400),
 }
 

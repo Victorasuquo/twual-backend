@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .. import google_oidc
 from ..config import get_settings
 from ..db import get_db
-from ..dependencies import current_user
+from ..dependencies import SUSPENDED_DETAIL, current_user
 from ..middleware import check_email_limit, client_ip, enforce_email_limit, record_email_failure
 
 LOGIN_ANY_IP_LIMIT = 50
@@ -96,7 +96,7 @@ async def _consume_action_token(db: AsyncSession, raw: str, kind: str) -> Action
 
 async def _active_user(db: AsyncSession, user_id: str | None) -> User | None:
     user = await db.get(User, user_id) if user_id else None
-    return user if user and user.deleted_at is None else None
+    return user if user and user.deleted_at is None and user.suspended_at is None else None
 
 
 @router.post("/auth/register", response_model=TokenResponse, status_code=201)
@@ -134,6 +134,8 @@ async def login(payload: LoginRequest, request: Request, db: AsyncSession = Depe
         await record_email_failure("login", ip_key)
         await record_email_failure("login_any_ip", email)
         raise HTTPException(status_code=401, detail="Invalid email or password")
+    if user.suspended_at is not None:  # only revealed after a correct password
+        raise HTTPException(status_code=403, detail=SUSPENDED_DETAIL)
     promote_if_admin(user)
     await db.commit()
     return _pair(user)
@@ -353,6 +355,9 @@ async def google_callback(request: Request, code: str | None = None, state: str 
     except IntegrityError:
         await db.rollback()
         return _google_error("account_conflict")
+    if user.suspended_at is not None:
+        await db.rollback()
+        return _google_error("account_suspended")
     raw = secrets.token_urlsafe(32)
     record.exchange_code_hash = hash_token(raw)
     record.user_id = user.id

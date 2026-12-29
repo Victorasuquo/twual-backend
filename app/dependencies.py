@@ -28,7 +28,12 @@ async def current_user(
     # One message for every rejection so a token cannot be used to probe account state.
     if not user or user.deleted_at is not None or int(user.token_version or 0) != payload["ver"]:
         raise HTTPException(status_code=401, detail="Invalid access token")
+    if user.suspended_at is not None:
+        raise HTTPException(status_code=403, detail=SUSPENDED_DETAIL)
     return user
+
+
+SUSPENDED_DETAIL = "This account is suspended. Contact hello@twual.com if you think this is a mistake."
 
 
 async def admin_user(user: User = Depends(current_user)) -> User:

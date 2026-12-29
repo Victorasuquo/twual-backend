@@ -59,7 +59,11 @@ class User(Base):
     # Bumped on password change, reset or deletion; tokens carrying an older value are rejected.
     token_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     google_sub: Mapped[str | None] = mapped_column(String(255), unique=True, nullable=True)
-    avatar_url: Mapped[str | None] = mapped_column(String(800), nullable=True)
+    avatar_url: Mapped[str | None] = mapped_column(String(800), nullable=True)  # from Google sign-in
+    avatar_key: Mapped[str | None] = mapped_column(String(500), nullable=True)  # uploaded photo (public bucket)
+    bio: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    suspended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    suspended_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
     terms_accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     privacy_accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
