@@ -52,10 +52,10 @@ def create_org(client: TestClient, owner: dict, name: str = "Example University"
     return response.json()
 
 
-def png(width: int, height: int) -> bytes:
+def png(width: int, height: int, rgb: bytes = b"\x10\x80\xf0") -> bytes:
     def chunk(kind: bytes, data: bytes) -> bytes:
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
-    raw = b"".join(b"\x00" + b"\x10\x80\xf0" * width for _ in range(height))
+    raw = b"".join(b"\x00" + rgb * width for _ in range(height))
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
 
 
@@ -149,7 +149,7 @@ def test_logo_and_banner_uploads() -> None:
         assert served.headers["content-type"] in {"image/webp", "image/png"}
         assert "immutable" in served.headers["cache-control"]
 
-        second = client.post(f"{base}/logo", files={"file": ("logo2.png", png(300, 300), "image/png")}, headers=owner["headers"]).json()["logo_url"]
+        second = client.post(f"{base}/logo", files={"file": ("logo2.png", png(300, 300, b"\xf0\x20\x10"), "image/png")}, headers=owner["headers"]).json()["logo_url"]
         assert second != logo_url  # content-hash versioned key
 
         banner = client.post(f"{base}/banner", files={"file": ("banner.png", png(1300, 320), "image/png")}, headers=owner["headers"])

@@ -1,7 +1,7 @@
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.models import Organisation, OpportunityStatus
+from app.models import OpportunityStatus, Organisation
 from tests.test_reels import API, h, make_opportunity, make_org, run, yt
 
 
