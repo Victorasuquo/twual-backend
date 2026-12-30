@@ -8,6 +8,7 @@
 - [x] SSRF-safe source fetching boundary and source provenance.
 - [x] Tenant checks on Source membership and analytics routes.
 - [x] Signed Paystack webhook validation and idempotent payment events.
+- [x] Flutterwave webhooks: constant-time `verif-hash` check, then every charge re-verified with Flutterwave's API and every cancellation confirmed before it changes billing state; idempotent events; one provider's event can never redeem the other's checkout or subscription.
 - [x] Account export and personal-data redaction flow.
 - [x] Malware scanner adapter connected for uploaded CVs and media; production requires the configured scanner.
 - [x] Error tracking and Prometheus-compatible metrics adapters available; deployment wiring remains.

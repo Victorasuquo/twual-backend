@@ -136,6 +136,7 @@ def _exempt(path: str, settings: Settings) -> bool:
     prefix = settings.api_prefix.rstrip("/")
     return path in {
         f"{prefix}/billing/paystack/webhook",
+        f"{prefix}/billing/flutterwave/webhook",
         f"{prefix}/health",
         f"{prefix}/health/live",
         f"{prefix}/health/ready",

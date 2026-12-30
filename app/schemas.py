@@ -509,6 +509,7 @@ class SubscriptionResponse(BaseModel):
     last_payment_status: str | None = None
     billing_interval: str | None = None  # month | year (NULL on legacy rows = month)
     currency: str | None = None  # NGN | USD (NULL on legacy rows = NGN)
+    provider: str | None = None  # paystack | flutterwave
 
 
 class BillingPriceResponse(BaseModel):
@@ -574,6 +575,7 @@ class BillingCheckoutResponse(BaseModel):
     authorization_url: str
     checkout_session_id: str
     status: str
+    provider: str = "paystack"  # paystack | flutterwave: who took this checkout (failover)
 
 
 class BillingCheckoutStatusResponse(BaseModel):
@@ -588,6 +590,7 @@ class BillingCheckoutStatusResponse(BaseModel):
     billing_interval: str | None = None
     currency: str | None = None
     amount: int | None = None
+    provider: str | None = None
 
 
 class BillingPaymentResponse(BaseModel):
@@ -623,6 +626,8 @@ class BillingAdminHealthResponse(BaseModel):
     pending_payment_count: int
     failed_payment_count: int
     subscription_states: dict[str, int]
+    providers: list[dict] = Field(default_factory=list)  # per-provider configuration and circuit state
+    checkout_order: list[str] = Field(default_factory=list)
 
 
 class EmailPreferenceUpdate(BaseModel):

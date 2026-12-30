@@ -12,7 +12,8 @@ Configure these in the deployment secret store, never in GitHub source files or 
 - `STORAGE_BUCKET`, `STORAGE_REGION`, `STORAGE_ACCESS_KEY`, `STORAGE_SECRET_KEY`, and optional `STORAGE_ENDPOINT_URL` for private S3-compatible object storage.
 - `JWT_SECRET`: random secret, at least 32 characters, rotated through a controlled deployment.
 - `RESEND_API_KEY` and a verified `RESEND_FROM_EMAIL` domain.
-- `PAYSTACK_SECRET_KEY`, `PAYSTACK_PLUS_PLAN_CODE`, and the Paystack webhook URL.
+- `PAYSTACK_SECRET_KEY`, the `PAYSTACK_PRO_*_PLAN_CODE` settings, and the Paystack webhook URL.
+- Optional backup provider: `FLUTTERWAVE_SECRET_KEY`, `FLUTTERWAVE_SECRET_HASH`, the `FLUTTERWAVE_PRO_*_PLAN_ID` settings, and `PAYMENT_PROVIDERS` (checkout order).
 - Google OIDC credentials and the exact production callback URL when Google sign-in is enabled.
 - `CLAMAV_HOST` and `CLAMAV_PORT` for the malware scanner, with `MALWARE_SCANNING_REQUIRED=true`.
 - `ERROR_TRACKING_DSN` and `METRICS_ENABLED=true` for operational visibility.
@@ -56,6 +57,8 @@ Do not call `Base.metadata.create_all` against a production database. The API on
 - Record the restore time, data loss window, failed checks, and remediation owner in the release log.
 
 ## Incident response
+
+- **A payment provider is down.** Nothing to do for checkout: it fails over to the next provider in `PAYMENT_PROVIDERS` and the circuit breaker keeps it there for the cooldown (admin → Operations → Payments shows each provider's failures and last error). Renewals on the provider that is down are delayed, not lost: Runners keep Pro for 24 hours past the period end, and webhook events that could not be verified stay unprocessed and are retried every 10 minutes. For a long outage, put the healthy provider first in `PAYMENT_PROVIDERS` and redeploy. Keep the other provider's keys so its subscribers keep renewing once it is back.
 
 - For unsafe or payment-demand content, pause the opportunity, preserve the audit record, and resolve the Trustcore case.
 - For credential exposure, revoke/rotate the affected secret, invalidate sessions if JWT signing material was exposed, and review logs.

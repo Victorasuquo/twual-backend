@@ -292,13 +292,14 @@ async def _refresh_site_metrics(sessions: SessionFactory) -> str:
 
 
 async def _reprocess_billing_events(sessions: SessionFactory) -> str:
-    """Retry Paystack webhook events whose background processing failed or never ran."""
+    """Retry Paystack and Flutterwave webhook events whose processing failed, never ran, or
+    is waiting on a charge that was not final yet."""
     from .billing import reprocess_unprocessed_events
 
     async with sessions() as db:
         result = await reprocess_unprocessed_events(db)
         await db.commit()
-    summary = f"billing events reprocessed: {result['processed']} processed, {result['failed']} failed"
+    summary = f"billing events reprocessed: {result['processed']} processed, {result['failed']} failed, {result.get('pending', 0)} still pending"
     return _finish("reprocess_billing_events", summary, result["failed"])
 
 

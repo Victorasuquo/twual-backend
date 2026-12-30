@@ -1,4 +1,5 @@
 import json
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -33,12 +34,12 @@ from ..billing import (
     pro_plan,
     pro_prices,
     process_payment_event_by_id,
-    verification_event,
     webhook_event_id,
 )
 from ..config import get_settings
 from ..db import get_db
 from ..dependencies import current_user
+from ..flutterwave import webhook_event_id as flutterwave_event_id
 from ..models import (
     BillingCheckoutSession,
     BillingPayment,
@@ -47,7 +48,17 @@ from ..models import (
     Subscription,
     User,
 )
-from ..providers import PaystackProvider, verify_paystack_signature
+from ..payments import (
+    FLUTTERWAVE,
+    PAYSTACK,
+    ReferenceMismatch,
+    breaker,
+    callback_url,
+    client_for,
+    label,
+    verify_reference,
+)
+from ..providers import ProviderError, verify_flutterwave_hash, verify_paystack_signature
 from ..quota import quota_status
 from ..schemas import (
     BillingCheckoutRequest,
@@ -62,6 +73,7 @@ from ..schemas import (
 from .common import is_expired
 
 router = APIRouter()
+logger = logging.getLogger("twual.billing")
 
 
 def price_response(price: Price, monthly_for_currency: int | None = None, available: bool | None = None) -> BillingPriceResponse:
@@ -86,7 +98,7 @@ def catalogue_responses(prices: list[Price]) -> list[BillingPriceResponse]:
 def plan_response(plan: PlanDefinition, configured: bool | None = None, prices: list[Price] | None = None) -> BillingPlanResponse:
     settings = get_settings()
     if configured is None:
-        configured = plan.code == FREE_CODE or bool(settings.paystack_secret_key and plan.paystack_plan_code)
+        configured = plan.code == FREE_CODE or bool(settings.paystack_secret_key and plan.paystack_plan_code) or bool(settings.flutterwave_secret_key and prices and any(FLUTTERWAVE in price.providers for price in prices))
     price_rows: list[BillingPriceResponse] = []
     if plan.code == FREE_CODE:
         price_rows = [price_response(Price(FREE_CODE, interval, currency, 0, None, True)) for currency in ("NGN", "USD") for interval in ("month", "year")]
@@ -131,7 +143,6 @@ async def my_quota(user: User = Depends(current_user), db: AsyncSession = Depend
 
 @router.post("/billing/checkout", response_model=BillingCheckoutResponse)
 async def billing_checkout(payload: BillingCheckoutRequest, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> BillingCheckoutResponse:
-    settings = get_settings()
     requested = payload.requested_plan
     if requested == PRO_AI_CODE:
         raise HTTPException(status_code=409, detail="Twual Pro AI is coming soon and cannot be bought yet")
@@ -145,31 +156,45 @@ async def billing_checkout(payload: BillingCheckoutRequest, user: User = Depends
         raise HTTPException(status_code=409, detail="Twual Pro is already active for this account")
     pending = await db.scalar(select(BillingCheckoutSession).where(BillingCheckoutSession.user_id == user.id, BillingCheckoutSession.plan_code.in_(PRO_CODES), BillingCheckoutSession.status == "pending").order_by(BillingCheckoutSession.created_at.desc()))
     same_price = bool(pending and (pending.billing_interval or "month") == price.interval and (pending.currency or "NGN") == price.currency)
-    if pending and same_price and pending.authorization_url and pending.amount >= price.amount_minor and (not pending.expires_at or not is_expired(pending.expires_at)):
-        return BillingCheckoutResponse(reference=pending.reference, authorization_url=pending.authorization_url, checkout_session_id=pending.id, status=pending.status)
+    reusable = bool(pending and same_price and pending.authorization_url and pending.amount >= price.amount_minor and (not pending.expires_at or not is_expired(pending.expires_at)))
+    if pending and reusable and (pending.provider or PAYSTACK) in price.providers and not breaker.is_open(pending.provider or PAYSTACK):
+        return BillingCheckoutResponse(reference=pending.reference, authorization_url=pending.authorization_url, checkout_session_id=pending.id, status=pending.status, provider=pending.provider or PAYSTACK)
 
-    reference = f"twual_{secrets.token_urlsafe(18)}"
-    session = BillingCheckoutSession(user_id=user.id, plan_code=PRO_CODE, reference=reference, amount=price.amount_minor, currency=price.currency, billing_interval=price.interval, status="pending", expires_at=datetime.now(timezone.utc) + timedelta(hours=2))
-    db.add(session)
-    await db.flush()
-    try:
-        checkout = await PaystackProvider().initialize_transaction(email=user.email, amount=session.amount, currency=session.currency, plan_code=price.paystack_plan_code, metadata={"user_id": user.id, "product": PRO_CODE, "checkout_session_id": session.id, "interval": price.interval, "currency": price.currency}, callback_url=settings.paystack_callback_url or f"{settings.frontend_url.rstrip('/')}/app/billing/result", reference=reference)
-    except Exception as exc:
-        session.status = "failed"
-        session.provider_response = {"error": str(exc)[:500]}
+    # Failover: try each provider that can sell this price, healthy ones first. Each attempt is
+    # its own checkout session (and reference), so a late webhook for a failed attempt can never
+    # redeem the one that succeeded.
+    attempts: list[str] = []
+    for provider in breaker.ordered(list(price.providers)):
+        reference = f"twual_{secrets.token_urlsafe(18)}"
+        session = BillingCheckoutSession(user_id=user.id, plan_code=PRO_CODE, provider=provider, reference=reference, amount=price.amount_minor, currency=price.currency, billing_interval=price.interval, status="pending", expires_at=datetime.now(timezone.utc) + timedelta(hours=2))
+        db.add(session)
+        await db.flush()
+        metadata = {"user_id": user.id, "product": PRO_CODE, "checkout_session_id": session.id, "interval": price.interval, "currency": price.currency}
+        try:
+            checkout = await client_for(provider).initialize_transaction(email=user.email, amount=session.amount, currency=session.currency, plan_code=price.plan_for(provider), metadata=metadata, callback_url=callback_url(provider), reference=reference, customer_name=user.full_name)
+            if not checkout.get("authorization_url"):
+                raise ProviderError(f"{label(provider)} did not return a checkout URL", provider=provider, retryable=True)
+        except Exception as exc:  # noqa: BLE001 - any provider failure fails over to the next one
+            session.status = "failed"
+            session.provider_response = {"error": str(exc)[:500]}
+            breaker.record_failure(provider, str(exc))
+            attempts.append(provider)
+            await db.commit()
+            logger.warning("billing_checkout_provider_failed", extra={"provider": provider, "error": str(exc)[:300]})
+            continue
+        breaker.record_success(provider)
+        session.authorization_url = checkout.get("authorization_url")
+        session.provider_response = checkout
+        subscription = await db.scalar(select(Subscription).where(Subscription.user_id == user.id, Subscription.plan_code.in_(PRO_CODES), Subscription.status == "pending"))
+        if not subscription:
+            db.add(Subscription(user_id=user.id, plan_code=PRO_CODE, status="pending", provider=provider, billing_interval=price.interval, currency=price.currency))
+        else:
+            subscription.provider, subscription.billing_interval, subscription.currency = provider, price.interval, price.currency
         await db.commit()
-        raise HTTPException(status_code=503, detail="Paystack checkout is temporarily unavailable") from exc
-    session.authorization_url = checkout.get("authorization_url")
-    session.provider_response = checkout
-    subscription = await db.scalar(select(Subscription).where(Subscription.user_id == user.id, Subscription.plan_code.in_(PRO_CODES), Subscription.status == "pending"))
-    if not subscription:
-        db.add(Subscription(user_id=user.id, plan_code=PRO_CODE, status="pending", billing_interval=price.interval, currency=price.currency))
-    else:
-        subscription.billing_interval, subscription.currency = price.interval, price.currency
-    await db.commit()
-    if not session.authorization_url:
-        raise HTTPException(status_code=503, detail="Paystack did not return a checkout URL")
-    return BillingCheckoutResponse(reference=reference, authorization_url=session.authorization_url, checkout_session_id=session.id, status=session.status)
+        if attempts:
+            logger.warning("billing_checkout_failed_over", extra={"provider": provider, "failed": attempts})
+        return BillingCheckoutResponse(reference=reference, authorization_url=session.authorization_url, checkout_session_id=session.id, status=session.status, provider=provider)
+    raise HTTPException(status_code=503, detail="Checkout is temporarily unavailable. Please try again in a few minutes.")
 
 
 @router.get("/billing/summary", response_model=BillingSummaryResponse)
@@ -199,8 +224,8 @@ async def billing_checkout_status(reference: str, user: User = Depends(current_u
         status = "success" if entitlement else "pending"
     if session.expires_at and is_expired(session.expires_at) and status == "pending":
         status = "expired"
-    message = "Payment is being confirmed by Paystack." if status == "pending" else ("The amount paid did not match the Twual Pro price. Contact support for help." if status == "rejected" else None)
-    return BillingCheckoutStatusResponse(reference=reference, status=status, plan_code=PRO_CODE if session.plan_code in PRO_CODES else session.plan_code, authorization_url=session.authorization_url, payment_status=payment.status if payment else None, subscription_status=subscription.status if subscription else None, entitlement_active=bool(entitlement), message=message, billing_interval=session.billing_interval or "month", currency=session.currency or "NGN", amount=session.amount)
+    message = f"Payment is being confirmed by {label(session.provider)}." if status == "pending" else ("The amount paid did not match the Twual Pro price. Contact support for help." if status == "rejected" else None)
+    return BillingCheckoutStatusResponse(reference=reference, status=status, plan_code=PRO_CODE if session.plan_code in PRO_CODES else session.plan_code, authorization_url=session.authorization_url, payment_status=payment.status if payment else None, subscription_status=subscription.status if subscription else None, entitlement_active=bool(entitlement), message=message, billing_interval=session.billing_interval or "month", currency=session.currency or "NGN", amount=session.amount, provider=session.provider or PAYSTACK)
 
 
 @router.post("/billing/checkout/{reference}/verify", response_model=BillingCheckoutStatusResponse)
@@ -208,23 +233,24 @@ async def verify_billing_checkout(reference: str, user: User = Depends(current_u
     session = await db.scalar(select(BillingCheckoutSession).where(BillingCheckoutSession.reference == reference, BillingCheckoutSession.user_id == user.id))
     if not session:
         raise HTTPException(status_code=404, detail="Checkout session not found")
+    provider = (session.provider or PAYSTACK).lower()
     try:
-        result = await PaystackProvider().verify_transaction(reference)
+        event_name, data, provider_status, transaction_id = await verify_reference(provider, reference)
+    except ReferenceMismatch as exc:
+        raise HTTPException(status_code=502, detail=f"{label(provider)} returned a different transaction") from exc
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Paystack verification is temporarily unavailable") from exc
-    if str(result.get("reference") or reference) != reference:
-        raise HTTPException(status_code=502, detail="Paystack returned a different transaction")
-    event_name, provider_status = verification_event(result)
+        raise HTTPException(status_code=503, detail=f"{label(provider)} verification is temporarily unavailable") from exc
     if event_name:
-        event_id = f"verification:{reference}:{result.get('id') or 'unknown'}:{provider_status}"
+        prefix = "verification" if provider == PAYSTACK else f"verification:{provider}"
+        event_id = f"{prefix}:{reference}:{transaction_id or 'unknown'}:{provider_status}"
         event = await db.scalar(select(PaymentEvent).where(PaymentEvent.provider_event_id == event_id))
         if not event:
-            event = PaymentEvent(provider_event_id=event_id, event_type=event_name, payload={"event": event_name, "data": result}, processed=True)
+            event = PaymentEvent(provider=provider, provider_event_id=event_id, event_type=event_name, payload={"event": event_name, "data": data}, processed=True)
             try:
                 async with db.begin_nested():
                     db.add(event)
                     await db.flush()
-                await apply_provider_event(db, event_name, event.payload)
+                await apply_provider_event(db, event_name, event.payload, provider=provider)
                 await db.commit()
             except IntegrityError:
                 await db.rollback()  # a concurrent verify already applied this result
@@ -247,11 +273,12 @@ async def billing_payments(user: User = Depends(current_user), db: AsyncSession 
 async def cancel_billing_subscription(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict[str, str | bool]:
     subscription = await db.scalar(select(Subscription).where(Subscription.user_id == user.id, Subscription.plan_code.in_(PRO_CODES), Subscription.status == "active").order_by(Subscription.created_at.desc()))
     if not subscription or not subscription.provider_subscription_ref:
-        raise HTTPException(status_code=404, detail="An active Paystack subscription was not found")
+        raise HTTPException(status_code=404, detail="An active subscription was not found")
+    provider = subscription.provider or PAYSTACK
     try:
-        await PaystackProvider().cancel_subscription(subscription.provider_subscription_ref, subscription.provider_subscription_token)
+        await client_for(provider).cancel_subscription(subscription.provider_subscription_ref, subscription.provider_subscription_token)
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Paystack could not schedule cancellation") from exc
+        raise HTTPException(status_code=503, detail=f"{label(provider)} could not schedule cancellation") from exc
     subscription.status = "non_renewing"
     subscription.cancel_at_period_end = True
     subscription.cancelled_at = datetime.now(timezone.utc)
@@ -263,11 +290,12 @@ async def cancel_billing_subscription(user: User = Depends(current_user), db: As
 async def resume_billing_subscription(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> dict[str, str | bool]:
     subscription = await db.scalar(select(Subscription).where(Subscription.user_id == user.id, Subscription.plan_code.in_(PRO_CODES), Subscription.status == "non_renewing").order_by(Subscription.created_at.desc()))
     if not subscription or not subscription.provider_subscription_ref:
-        raise HTTPException(status_code=404, detail="A non-renewing Paystack subscription was not found")
+        raise HTTPException(status_code=404, detail="A non-renewing subscription was not found")
+    provider = subscription.provider or PAYSTACK
     try:
-        await PaystackProvider().enable_subscription(subscription.provider_subscription_ref, subscription.provider_subscription_token)
+        await client_for(provider).enable_subscription(subscription.provider_subscription_ref, subscription.provider_subscription_token)
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Paystack could not resume this subscription") from exc
+        raise HTTPException(status_code=503, detail=f"{label(provider)} could not resume this subscription") from exc
     subscription.status = "active"
     subscription.cancel_at_period_end = False
     subscription.cancelled_at = None
@@ -300,7 +328,40 @@ async def paystack_webhook(request: Request, background_tasks: BackgroundTasks, 
         if not existing.processed and get_settings().billing_webhook_processing_enabled:
             background_tasks.add_task(process_payment_event_by_id, existing.id)
         return {"status": "accepted"}
-    event = PaymentEvent(provider_event_id=event_id, event_type=event_name, payload=payload, processed=False)
+    event = PaymentEvent(provider=PAYSTACK, provider_event_id=event_id, event_type=event_name, payload=payload, processed=False)
+    db.add(event)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()  # concurrent duplicate delivery
+        return {"status": "accepted"}
+    if get_settings().billing_webhook_processing_enabled:
+        background_tasks.add_task(process_payment_event_by_id, event.id)
+    return {"status": "accepted"}
+
+
+@router.post("/billing/flutterwave/webhook", status_code=200)
+async def flutterwave_webhook(request: Request, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    """Flutterwave webhooks. The verif-hash header admits the event; the event is stored and
+    then applied only after Flutterwave's API confirms it (``flutterwave.normalise_webhook``).
+    Flutterwave treats anything but HTTP 200 as a failed delivery and retries."""
+    if not verify_flutterwave_hash(request.headers.get("verif-hash")):
+        raise HTTPException(status_code=401, detail="Invalid payment signature")
+    body = await request.body()
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="Payment webhook body is not valid JSON") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Payment webhook body is not an object")
+    event_name = str(payload.get("event") or payload.get("event.type") or "unknown")[:120]
+    event_id = flutterwave_event_id(payload, body)
+    existing = await db.scalar(select(PaymentEvent).where(PaymentEvent.provider_event_id == event_id))
+    if existing:
+        if not existing.processed and get_settings().billing_webhook_processing_enabled:
+            background_tasks.add_task(process_payment_event_by_id, existing.id)
+        return {"status": "accepted"}
+    event = PaymentEvent(provider=FLUTTERWAVE, provider_event_id=event_id, event_type=event_name, payload=payload, processed=False)
     db.add(event)
     try:
         await db.commit()

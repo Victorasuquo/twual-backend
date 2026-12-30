@@ -13,8 +13,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..backups import backup_manifest_status
-from ..billing import apply_provider_event, configured_paystack_plan_code, verification_event
-from ..config import get_settings
+from ..billing import apply_provider_event, configured_paystack_plan_code
+from ..config import PAYMENT_PROVIDER_NAMES, get_settings
 from ..db import get_db
 from ..dependencies import admin_user
 from ..ingestion import (
@@ -60,7 +60,15 @@ from ..orgs import (
     verify_organisation,
 )
 from ..orgs import audit as audit_org
-from ..providers import PaystackProvider
+from ..payments import (
+    ReferenceMismatch,
+    breaker,
+    checkout_providers,
+    provider_configured,
+    verify_reference,
+)
+from ..payments import environment as payment_environment
+from ..payments import label as payment_label
 from ..schemas import (
     AdminOrganisationCreate,
     BillingAdminHealthResponse,
@@ -791,7 +799,36 @@ async def operations_status(_: User = Depends(admin_user), db: AsyncSession = De
             "pending_payment_count": pending_payments,
             "failed_payment_count": failed_payments,
             "subscription_states": {status: count for status, count in state_rows.all()},
+            "checkout_order": checkout_providers(),
+            "providers": [await _provider_health(db, name) for name in PAYMENT_PROVIDER_NAMES],
         },
+    }
+
+
+async def _provider_health(db: AsyncSession, name: str) -> dict:
+    """One provider's configuration, circuit state and webhook activity. No secrets."""
+    settings = get_settings()
+    if name == "paystack":
+        plans = {"month_ngn": bool(configured_paystack_plan_code()), "year_ngn": bool(settings.paystack_pro_yearly_plan_code), "month_usd": bool(settings.paystack_pro_usd_plan_code), "year_usd": bool(settings.paystack_pro_usd_yearly_plan_code)}
+        webhook_secret = bool(settings.paystack_secret_key)
+    else:
+        plans = {"month_ngn": bool(settings.flutterwave_pro_plan_id), "year_ngn": bool(settings.flutterwave_pro_yearly_plan_id), "month_usd": bool(settings.flutterwave_pro_usd_plan_id), "year_usd": bool(settings.flutterwave_pro_usd_yearly_plan_id)}
+        webhook_secret = bool(settings.flutterwave_secret_hash)
+    last = await db.scalar(select(PaymentEvent.created_at).where(PaymentEvent.provider == name).order_by(PaymentEvent.created_at.desc()).limit(1))
+    unprocessed = await db.scalar(select(func.count(PaymentEvent.id)).where(PaymentEvent.provider == name, PaymentEvent.processed.is_(False))) or 0
+    active = await db.scalar(select(func.count(Subscription.id)).where(Subscription.provider == name, Subscription.status.in_(["active", "non_renewing"]))) or 0
+    return {
+        "name": name,
+        "label": payment_label(name),
+        "configured": provider_configured(name),
+        "takes_checkouts": name in checkout_providers() and provider_configured(name),
+        "environment": payment_environment(name),
+        "plans": plans,
+        "webhook_secret_configured": webhook_secret,
+        "last_webhook_at": last,
+        "unprocessed_webhooks": unprocessed,
+        "active_subscriptions": active,
+        **breaker.snapshot(name),
     }
 
 
@@ -815,22 +852,25 @@ async def billing_admin_reconcile(reference: str, user: User = Depends(admin_use
     checkout = await db.scalar(select(BillingCheckoutSession).where(BillingCheckoutSession.reference == reference))
     if not checkout:
         raise HTTPException(status_code=404, detail="Checkout reference not found")
+    provider = checkout.provider or "paystack"
     try:
-        result = await PaystackProvider().verify_transaction(reference)
+        event_name, data, provider_status, transaction_id = await verify_reference(provider, reference)
+    except ReferenceMismatch as exc:
+        raise HTTPException(status_code=502, detail=f"{payment_label(provider)} returned a different transaction") from exc
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Paystack verification is temporarily unavailable") from exc
-    event_name, provider_status = verification_event(result)
+        raise HTTPException(status_code=503, detail=f"{payment_label(provider)} verification is temporarily unavailable") from exc
     outcome = "pending"
     if event_name:
-        provider_id = f"admin-verification:{reference}:{result.get('id') or 'unknown'}:{provider_status}"
+        prefix = "admin-verification" if provider == "paystack" else f"admin-verification:{provider}"
+        provider_id = f"{prefix}:{reference}:{transaction_id or 'unknown'}:{provider_status}"
         event = await db.scalar(select(PaymentEvent).where(PaymentEvent.provider_event_id == provider_id))
         if not event:
-            event = PaymentEvent(provider_event_id=provider_id, event_type=event_name, payload={"event": event_name, "data": result}, processed=True)
+            event = PaymentEvent(provider=provider, provider_event_id=provider_id, event_type=event_name, payload={"event": event_name, "data": data}, processed=True)
             db.add(event)
-            outcome = await apply_provider_event(db, event_name, event.payload)
+            outcome = await apply_provider_event(db, event_name, event.payload, provider=provider)
         else:
             outcome = "duplicate"
-    db.add(AuditLog(actor_id=user.id, action="billing.reconcile", entity_type="billing_checkout_session", entity_id=checkout.id, metadata_json={"reference": reference, "provider_status": provider_status, "outcome": outcome}))
+    db.add(AuditLog(actor_id=user.id, action="billing.reconcile", entity_type="billing_checkout_session", entity_id=checkout.id, metadata_json={"reference": reference, "provider": provider, "provider_status": provider_status, "outcome": outcome}))
     await db.commit()
     return {"reference": reference, "provider_status": provider_status, "processed": event_name is not None, "outcome": outcome}
 

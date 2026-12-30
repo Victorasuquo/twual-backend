@@ -10,7 +10,7 @@ picked by the container command (`scripts/entrypoint.sh`):
 | `beat` | Celery beat scheduler (crontab, Africa/Lagos) | **exactly 1** task |
 | `migrate` | `alembic upgrade head` | one-off task per release, before the api rolls |
 
-Managed services outside AWS: Supabase (Postgres), MongoDB Atlas, Cloudflare R2, Resend, Paystack,
+Managed services outside AWS: Supabase (Postgres), MongoDB Atlas, Cloudflare R2, Resend, Paystack, Flutterwave,
 Google OAuth. Inside AWS: ECS Fargate, ECR, ALB + ACM, ElastiCache (Redis), Secrets Manager,
 CloudWatch Logs, and a ClamAV task.
 
@@ -58,6 +58,14 @@ PAYSTACK_PRO_YEARLY_PLAN_CODE=PLN_...
 PAYSTACK_PRO_USD_PLAN_CODE=PLN_... PAYSTACK_PRO_USD_YEARLY_PLAN_CODE=PLN_...
 PAYSTACK_CALLBACK_URL=https://twual.com/app/billing/result
 PAYSTACK_WEBHOOK_URL=https://api.twual.com/api/v1/billing/paystack/webhook
+# Flutterwave (backup provider). Leave FLUTTERWAVE_SECRET_KEY empty to run on Paystack alone.
+FLUTTERWAVE_SECRET_KEY=FLWSECK-... FLUTTERWAVE_PUBLIC_KEY=FLWPUBK-...
+FLUTTERWAVE_SECRET_HASH=<openssl rand -hex 32>
+FLUTTERWAVE_PRO_PLAN_ID=... FLUTTERWAVE_PRO_YEARLY_PLAN_ID=...
+# Optional, both or neither:
+FLUTTERWAVE_PRO_USD_PLAN_ID=... FLUTTERWAVE_PRO_USD_YEARLY_PLAN_ID=...
+FLUTTERWAVE_CALLBACK_URL=https://twual.com/app/billing/result
+PAYMENT_PROVIDERS=paystack,flutterwave   # checkout order: primary first, backup next
 RESEND_API_KEY=re_...
 RESEND_FROM_EMAIL=Twual <hello@twual.com>
 RESEND_NOTIFICATIONS_FROM_EMAIL=Twual <notifications@notify.twual.com>
@@ -117,6 +125,31 @@ That's deliberate.
     sell it.
   - Set the webhook URL to `https://api.twual.com/api/v1/billing/paystack/webhook` and the callback URL
     to `https://twual.com/app/billing/result`.
+- **Flutterwave** (the backup provider; needs business KYC for live keys).
+  - Dashboard → Payment plans: create one plan per price and copy each numeric plan id into its
+    setting. Same amounts as Paystack, in major units:
+
+    | Plan name | Currency | Amount | Interval | Setting |
+    | --- | --- | --- | --- | --- |
+    | Twual Pro | NGN | 999 | monthly | `FLUTTERWAVE_PRO_PLAN_ID` (required) |
+    | Twual Pro (yearly) | NGN | 11389 | yearly | `FLUTTERWAVE_PRO_YEARLY_PLAN_ID` (required) |
+    | Twual Pro USD | USD | 0.99 | monthly | `FLUTTERWAVE_PRO_USD_PLAN_ID` (optional) |
+    | Twual Pro USD (yearly) | USD | 11.29 | yearly | `FLUTTERWAVE_PRO_USD_YEARLY_PLAN_ID` (optional) |
+
+  - Settings → Webhooks: URL `https://api.twual.com/api/v1/billing/flutterwave/webhook`, a random
+    secret hash (32+ characters) that you also put in `FLUTTERWAVE_SECRET_HASH`, and turn on
+    "Enable webhook retries", "Receive webhook response in JSON format" and the charge and
+    subscription events. The API checks the `verif-hash` header, then re-reads every charge from
+    Flutterwave's verify endpoint before granting Pro, so a leaked hash alone cannot grant it.
+  - Allow-list nothing: the API calls `api.flutterwave.com` over the NAT gateway like Paystack.
+- **Choosing and switching providers.** `PAYMENT_PROVIDERS` is the checkout order. With both set,
+  a checkout that fails on the first (timeout, 5xx, 429 or a rejected request) is retried on the
+  second straight away, and after `PAYMENT_FAILOVER_THRESHOLD` consecutive failures the first is
+  skipped for `PAYMENT_FAILOVER_COOLDOWN_SECONDS`. Subscriptions stay with the provider they were
+  bought on: a provider's renewals, webhooks, cancellation and verification keep working while
+  its secret key is set, even if it is removed from `PAYMENT_PROVIDERS`. To switch the primary,
+  reorder the list and redeploy; never remove a provider's keys while it has active subscribers
+  (admin → Operations → Payments shows the count).
 - **Vercel (frontend).**
   - Set `VITE_API_URL=https://api.twual.com/api/v1` for Production and Preview. The build fails without
     it, on purpose.
@@ -164,8 +197,10 @@ email in `ADMIN_EMAILS` and sign in with a verified email.
 5. Open a share link in a private window: it shows only that opportunity.
 6. Reels: submit a YouTube URL as a verified org. It auto-publishes and plays on `/reels`, and the
    admin "Live now" panel shows you watching.
-7. Paystack test mode: a checkout grants Pro, the webhook shows as processed in the admin billing
-   health, and cancelling works.
+7. Paystack and Flutterwave test modes, each as the first entry in `PAYMENT_PROVIDERS` in turn: a
+   checkout grants Pro, the webhook shows as processed in admin → Operations → Payments, and
+   cancelling works. Then set a wrong `PAYSTACK_SECRET_KEY` on staging and check that a checkout
+   still opens on Flutterwave.
 8. `curl -H "Authorization: Bearer $METRICS_TOKEN" https://api.twual.com/api/v1/metrics` returns
    metrics. Without the token it returns 401 or 404.
 

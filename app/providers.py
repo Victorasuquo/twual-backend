@@ -29,8 +29,51 @@ async def initialize_paystack_transaction(email: str, user_id: str, plan_code: s
     )
 
 
+class ProviderError(RuntimeError):
+    """A payment-provider failure. ``retryable`` is True for network errors, timeouts, 429 and
+    5xx: the provider may be down, so checkout fails over to the next one."""
+
+    def __init__(self, message: str, *, provider: str, status_code: int | None = None, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.provider = provider
+        self.status_code = status_code
+        self.retryable = retryable
+
+
+async def _provider_request(provider: str, client: httpx.AsyncClient | None, timeout: float, method: str, url: str, secret: str, **kwargs) -> dict:
+    """One authenticated JSON request. Errors become ProviderError; secrets never reach messages."""
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=timeout)
+    try:
+        response = await http.request(method, url, headers={"Authorization": f"Bearer {secret}"}, **kwargs)
+    except httpx.TimeoutException as exc:
+        raise ProviderError(f"{provider} timed out", provider=provider, retryable=True) from exc
+    except httpx.HTTPError as exc:
+        raise ProviderError(f"{provider} is unreachable: {type(exc).__name__}", provider=provider, retryable=True) from exc
+    finally:
+        if owns_client:
+            await http.aclose()
+    if response.status_code >= 400:
+        message = ""
+        try:
+            message = str(response.json().get("message") or "")
+        except ValueError:
+            pass
+        retryable = response.status_code == 429 or response.status_code >= 500
+        raise ProviderError(f"{provider} returned HTTP {response.status_code}" + (f": {message[:200]}" if message else ""), provider=provider, status_code=response.status_code, retryable=retryable)
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise ProviderError(f"{provider} returned a non-JSON response", provider=provider, status_code=response.status_code, retryable=True) from exc
+    if not isinstance(body, dict):
+        raise ProviderError(f"{provider} returned an unexpected response", provider=provider, status_code=response.status_code)
+    return body
+
+
 class PaystackProvider:
     """Small provider boundary so billing logic never depends on HTTP details."""
+
+    name = "paystack"
 
     def __init__(self, client: httpx.AsyncClient | None = None):
         self._client = client
@@ -38,21 +81,16 @@ class PaystackProvider:
     async def _request(self, method: str, path: str, **kwargs) -> dict:
         settings = get_settings()
         if not settings.paystack_secret_key:
-            raise RuntimeError("PAYSTACK_SECRET_KEY is not configured")
-        owns_client = self._client is None
-        client = self._client or httpx.AsyncClient(timeout=settings.paystack_request_timeout_seconds)
-        try:
-            response = await client.request(method, f"https://api.paystack.co{path}", headers={"Authorization": f"Bearer {settings.paystack_secret_key}"}, **kwargs)
-            response.raise_for_status()
-            body = response.json()
-            if not body.get("status", True):
-                raise RuntimeError(body.get("message", "Paystack request failed"))
-            return body.get("data", body)
-        finally:
-            if owns_client:
-                await client.aclose()
+            raise ProviderError("PAYSTACK_SECRET_KEY is not configured", provider=self.name)
+        body = await _provider_request(
+            self.name, self._client, settings.paystack_request_timeout_seconds,
+            method, f"https://api.paystack.co{path}", settings.paystack_secret_key, **kwargs,
+        )
+        if not body.get("status", True):
+            raise ProviderError(str(body.get("message") or "Paystack request failed"), provider=self.name)
+        return body.get("data", body)
 
-    async def initialize_transaction(self, *, email: str, amount: int, currency: str, plan_code: str | None, metadata: dict, callback_url: str, reference: str | None = None) -> dict:
+    async def initialize_transaction(self, *, email: str, amount: int, currency: str, plan_code: str | None, metadata: dict, callback_url: str, reference: str | None = None, customer_name: str | None = None) -> dict:
         payload = {"email": email, "amount": amount, "currency": currency, "metadata": metadata, "callback_url": callback_url}
         if plan_code:
             payload["plan"] = plan_code
@@ -80,6 +118,81 @@ class PaystackProvider:
 
     async def fetch_webhook_event(self, reference: str) -> dict:
         return await self.verify_transaction(reference)
+
+
+def flutterwave_amount(amount_minor: int) -> int | float:
+    """Flutterwave takes major units: 99900 kobo -> 999, 99 cents -> 0.99."""
+    if amount_minor % 100 == 0:
+        return amount_minor // 100
+    return round(amount_minor / 100, 2)
+
+
+def verify_flutterwave_hash(signature: str | None) -> bool:
+    """Flutterwave echoes the dashboard "secret hash" in the verif-hash header (not an HMAC), so
+    a valid header only admits the event; every charge is re-verified with the API before value."""
+    secret = get_settings().flutterwave_secret_hash
+    if not secret or not signature:
+        return False
+    return hmac.compare_digest(secret.encode(), signature.encode())
+
+
+class FlutterwaveProvider:
+    """Flutterwave v3: hosted checkout, transaction verification and subscriptions."""
+
+    name = "flutterwave"
+    base_url = "https://api.flutterwave.com/v3"
+
+    def __init__(self, client: httpx.AsyncClient | None = None):
+        self._client = client
+
+    async def _request(self, method: str, path: str, **kwargs) -> dict:
+        settings = get_settings()
+        if not settings.flutterwave_secret_key:
+            raise ProviderError("FLUTTERWAVE_SECRET_KEY is not configured", provider=self.name)
+        body = await _provider_request(
+            self.name, self._client, settings.flutterwave_request_timeout_seconds,
+            method, f"{self.base_url}{path}", settings.flutterwave_secret_key, **kwargs,
+        )
+        if str(body.get("status") or "").lower() != "success":
+            raise ProviderError(str(body.get("message") or "Flutterwave request failed")[:200], provider=self.name)
+        return body
+
+    async def initialize_transaction(self, *, email: str, amount: int, currency: str, plan_code: str | None, metadata: dict, callback_url: str, reference: str, customer_name: str | None = None) -> dict:
+        """Create a hosted payment link. ``amount`` is in minor units, like Paystack's."""
+        payload: dict = {
+            "tx_ref": reference,
+            "amount": flutterwave_amount(amount),
+            "currency": currency,
+            "redirect_url": callback_url,
+            "customer": {"email": email, **({"name": customer_name} if customer_name else {})},
+            "customizations": {"title": "Twual Pro"},
+            "meta": {key: str(value) for key, value in metadata.items()},
+            "session_duration": 120,  # minutes; matches the checkout session lifetime
+        }
+        if plan_code:
+            payload["payment_plan"] = int(plan_code) if str(plan_code).isdigit() else plan_code
+        else:
+            payload["payment_options"] = "card,banktransfer,ussd"
+        body = await self._request("POST", "/payments", json=payload)
+        link = (body.get("data") or {}).get("link")
+        return {"authorization_url": link, "reference": reference, "provider": self.name}
+
+    async def verify_transaction(self, transaction_id: str | int) -> dict:
+        return (await self._request("GET", f"/transactions/{int(transaction_id)}/verify")).get("data") or {}
+
+    async def verify_by_reference(self, reference: str) -> dict:
+        return (await self._request("GET", "/transactions/verify_by_reference", params={"tx_ref": reference})).get("data") or {}
+
+    async def list_subscriptions(self, **filters) -> list[dict]:
+        params = {key: value for key, value in filters.items() if value not in (None, "")}
+        data = (await self._request("GET", "/subscriptions", params=params)).get("data")
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+    async def cancel_subscription(self, subscription_id: str, email_token: str | None = None) -> dict:
+        return (await self._request("PUT", f"/subscriptions/{int(subscription_id)}/cancel")).get("data") or {}
+
+    async def enable_subscription(self, subscription_id: str, email_token: str | None = None) -> dict:
+        return (await self._request("PUT", f"/subscriptions/{int(subscription_id)}/activate")).get("data") or {}
 
 
 class ResendError(Exception):

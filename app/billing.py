@@ -1,12 +1,16 @@
-"""Billing state transitions and Paystack event handling.
+"""Billing state transitions and payment-provider event handling.
 
-Paystack is the payment authority; this module owns the local, idempotent subscription and
-entitlement projection exposed to Twual users.
+Paystack and Flutterwave are the payment authorities (``payments.py`` picks the checkout order
+and fails over between them); this module owns the local, idempotent subscription and
+entitlement projection exposed to Twual users. Every event is applied for one provider: a
+checkout, subscription or plan code of one provider never matches an event from the other.
+Flutterwave events are first verified with Flutterwave's API (``flutterwave.py``) and translated
+to the same internal event shape, so both providers pass the same grant rules below.
 
 Twual Pro (plan code ``twual_pro``) is the only paid tier. Rows written under the legacy code
 ``twual_plus`` keep working and are treated as Pro everywhere. Pro is sold at four prices (the
 catalogue, ``pro_prices``): monthly or yearly, in NGN or USD, each with its own Paystack plan
-code. Twual Pro AI (``twual_pro_ai``) is listed as coming soon and can never be bought.
+code (and Flutterwave plan id). Twual Pro AI (``twual_pro_ai``) is listed as coming soon and can never be bought.
 
 Grant rules (each one closes an exploit):
 - Pro is granted only when the event matches a BillingCheckoutSession by reference, a known
@@ -107,6 +111,11 @@ class Price:
     amount_minor: int  # kobo or cents
     paystack_plan_code: str | None
     available: bool
+    flutterwave_plan_id: str | None = None
+    providers: tuple[str, ...] = ()  # who can sell it now, in checkout order
+
+    def plan_for(self, provider: str) -> str | None:
+        return self.flutterwave_plan_id if provider == "flutterwave" else self.paystack_plan_code
 
     @property
     def paystack_interval(self) -> str:
@@ -132,10 +141,14 @@ def format_minor(amount_minor: int, currency: str) -> str:
 async def pro_prices(db) -> list[Price]:
     """The Twual Pro catalogue: (month|year) x (NGN|USD).
 
-    Monthly NGN is always available (the launch price; without a plan code it is a one-off
-    charge, and production requires the code). Every other price needs its Paystack plan code.
+    Paystack sells monthly NGN even without a plan code (a one-off charge; production requires
+    the code) and every other price with its plan code. Flutterwave sells a price only with its
+    payment plan id. ``providers`` lists who can sell each price, in checkout order.
     """
+    from .payments import checkout_providers
+
     settings = get_settings()
+    enabled = checkout_providers()
     row = await db.scalar(select(BillingPlan).where(BillingPlan.code == PRO_CODE))
     monthly_ngn = int(row.price_minor if row and row.price_minor else settings.paystack_pro_amount)
     codes = {
@@ -150,12 +163,23 @@ async def pro_prices(db) -> list[Price]:
         ("month", "USD"): int(settings.paystack_pro_usd_amount),
         ("year", "USD"): int(settings.paystack_pro_usd_yearly_amount),
     }
+    flutterwave_ids = {
+        ("month", "NGN"): settings.flutterwave_pro_plan_id,
+        ("year", "NGN"): settings.flutterwave_pro_yearly_plan_id,
+        ("month", "USD"): settings.flutterwave_pro_usd_plan_id,
+        ("year", "USD"): settings.flutterwave_pro_usd_yearly_plan_id,
+    }
     prices = []
     for currency in CURRENCIES:
         for interval in INTERVALS:
             code = codes[(interval, currency)] or None
-            available = (interval, currency) == ("month", "NGN") or bool(code)
-            prices.append(Price(PRO_CODE, interval, currency, amounts[(interval, currency)], code, available))
+            flw = str(flutterwave_ids[(interval, currency)] or "").strip() or None
+            can_sell = {
+                "paystack": (interval, currency) == ("month", "NGN") or bool(code),
+                "flutterwave": bool(flw),
+            }
+            sellers = tuple(name for name in enabled if can_sell.get(name))
+            prices.append(Price(PRO_CODE, interval, currency, amounts[(interval, currency)], code, bool(sellers), flw, sellers))
     return prices
 
 
@@ -168,11 +192,13 @@ async def find_price(db, interval: str | None, currency: str | None) -> Price:
     raise LookupError(f"No Twual Pro price for {interval}/{currency}")
 
 
-async def price_for_plan_code(db, paystack_plan_code: str | None) -> Price | None:
-    if not paystack_plan_code:
+async def price_for_plan_code(db, plan_code: str | None, provider: str = "paystack") -> Price | None:
+    """The catalogue price whose plan code (Paystack) or plan id (Flutterwave) this is."""
+    if not plan_code:
         return None
     for price in await pro_prices(db):
-        if price.paystack_plan_code and price.paystack_plan_code == str(paystack_plan_code):
+        own = price.plan_for(provider)
+        if own and own == str(plan_code):
             return price
     return None
 
@@ -228,8 +254,11 @@ async def active_pro_entitlement(db, user_id: str) -> Entitlement | None:
     return max(current, key=lambda item: as_utc(item.expires_at) or datetime.max.replace(tzinfo=timezone.utc))
 
 
-async def latest_pro_subscription(db, user_id: str) -> Subscription | None:
-    return await db.scalar(select(Subscription).where(Subscription.user_id == user_id, Subscription.plan_code.in_(PRO_CODES)).order_by(Subscription.created_at.desc(), Subscription.id.desc()))
+async def latest_pro_subscription(db, user_id: str, provider: str | None = None) -> Subscription | None:
+    query = select(Subscription).where(Subscription.user_id == user_id, Subscription.plan_code.in_(PRO_CODES))
+    if provider:
+        query = query.where(Subscription.provider == provider)
+    return await db.scalar(query.order_by(Subscription.created_at.desc(), Subscription.id.desc()))
 
 
 def parse_provider_datetime(value: Any) -> datetime | None:
@@ -325,16 +354,17 @@ def classify_event(event_name: str, data: dict) -> str:
     return "ignore"
 
 
-async def ensure_pro_entitlement(db, user_id: str, expires_at: datetime | None) -> Entitlement:
+async def ensure_pro_entitlement(db, user_id: str, expires_at: datetime | None, source: str = "paystack") -> Entitlement:
     """Activate (or extend) the user's Pro entitlement, migrating a legacy twual_plus row."""
     rows = list((await db.scalars(select(Entitlement).where(Entitlement.user_id == user_id, Entitlement.code.in_(PRO_CODES)))).all())
     entitlement = next((row for row in rows if row.code == PRO_CODE), None) or (rows[0] if rows else None)
     grace_end = expires_at + RENEWAL_GRACE if expires_at else None
     if not entitlement:
-        entitlement = Entitlement(user_id=user_id, code=PRO_CODE, source="paystack", status="active", expires_at=grace_end)
+        entitlement = Entitlement(user_id=user_id, code=PRO_CODE, source=source, status="active", expires_at=grace_end)
         db.add(entitlement)
         return entitlement
     entitlement.code = PRO_CODE
+    entitlement.source = source
     current = as_utc(entitlement.expires_at)
     if entitlement.status == "active" and current and grace_end and current > grace_end:
         grace_end = current  # never shorten paid time (out-of-order events)
@@ -376,7 +406,7 @@ class EventContext:
     user_id: str | None
     checkout: BillingCheckoutSession | None
     subscription: Subscription | None
-    plan_price: Price | None  # the catalogue price whose Paystack plan code the event carries
+    plan_price: Price | None  # the catalogue price whose plan code (of this provider) the event carries
 
     @property
     def plan_matched(self) -> bool:
@@ -394,16 +424,16 @@ async def expected_price(db, ctx: EventContext, known_subscription: bool) -> Pri
     return await find_price(db, "month", REQUIRED_CURRENCY)
 
 
-async def _resolve(db, data: dict) -> EventContext:
+async def _resolve(db, data: dict, provider: str = "paystack") -> EventContext:
     reference = str(data.get("reference")) if data.get("reference") else None
     nested_tx = data.get("transaction") if isinstance(data.get("transaction"), dict) else {}
     if not reference and nested_tx.get("reference"):
         reference = str(nested_tx["reference"])
     checkout = await db.scalar(select(BillingCheckoutSession).where(BillingCheckoutSession.reference == reference)) if reference else None
-    if checkout and checkout.plan_code not in PRO_CODES:
-        checkout = None
+    if checkout and (checkout.plan_code not in PRO_CODES or (checkout.provider or "paystack") != provider):
+        checkout = None  # one provider's event never redeems the other provider's checkout
     subscription_code = provider_subscription_code(data)
-    subscription = await db.scalar(select(Subscription).where(Subscription.provider_subscription_ref == subscription_code)) if subscription_code else None
+    subscription = await db.scalar(select(Subscription).where(Subscription.provider_subscription_ref == subscription_code, Subscription.provider == provider)) if subscription_code else None
     customer = _customer(data)
     customer_code = str(customer.get("customer_code")) if customer.get("customer_code") else None
 
@@ -415,27 +445,31 @@ async def _resolve(db, data: dict) -> EventContext:
     if not user_id and subscription:
         user_id = subscription.user_id
     if not user_id and customer_code:
-        by_customer = await db.scalar(select(Subscription).where(Subscription.provider_customer_ref == customer_code).order_by(Subscription.created_at.desc()))
+        by_customer = await db.scalar(select(Subscription).where(Subscription.provider_customer_ref == customer_code, Subscription.provider == provider).order_by(Subscription.created_at.desc()))
         user_id = by_customer.user_id if by_customer else None
     if not user_id and customer.get("email"):
         by_email = await db.scalar(select(User).where(func.lower(User.email) == str(customer["email"]).lower()))
         user_id = by_email.id if by_email else None
     if not subscription and user_id:
-        subscription = await latest_pro_subscription(db, user_id)
+        subscription = await latest_pro_subscription(db, user_id, provider)
 
-    plan_price = await price_for_plan_code(db, _plan_info(data).get("plan_code"))
+    plan_price = await price_for_plan_code(db, _plan_info(data).get("plan_code"), provider)
     return EventContext(user_id=user_id, checkout=checkout, subscription=subscription if subscription and subscription.plan_code in PRO_CODES else None, plan_price=plan_price)
 
 
-async def apply_provider_event(db, event_name: str, payload: dict) -> str:
-    """Project one Paystack event onto local billing state. Returns a short outcome code."""
+async def apply_provider_event(db, event_name: str, payload: dict, provider: str = "paystack") -> str:
+    """Project one provider event onto local billing state. Returns a short outcome code.
+
+    ``payload`` is Paystack-shaped (``{"event", "data"}``); Flutterwave events arrive here
+    already verified and translated by ``flutterwave.normalise_webhook``.
+    """
     data = payload.get("data", {}) or {}
     if not isinstance(data, dict):
         return "ignored_malformed"
     kind = classify_event(event_name, data)
     if kind == "ignore":
         return "ignored_event"
-    ctx = await _resolve(db, data)
+    ctx = await _resolve(db, data, provider)
     if not ctx.user_id:
         logger.warning("billing_event_unresolved", extra={"event": event_name})
         return "ignored_unknown_user"
@@ -458,17 +492,18 @@ async def apply_provider_event(db, event_name: str, payload: dict) -> str:
         if amount is None or amount < minimum or currency != price.currency:
             logger.warning("billing_event_amount_rejected", extra={"event": event_name, "amount": amount, "currency": currency})
             if reference and event_name == "charge.success":
-                await _upsert_payment(db, reference=reference, values={"user_id": ctx.user_id, "checkout_session_id": ctx.checkout.id if ctx.checkout else None, "amount": amount or 0, "currency": currency or "", "status": "rejected", "provider_payload": payload})
+                await _upsert_payment(db, reference=reference, values={"provider": provider, "user_id": ctx.user_id, "checkout_session_id": ctx.checkout.id if ctx.checkout else None, "amount": amount or 0, "currency": currency or "", "status": "rejected", "provider_payload": payload})
             return "ignored_amount"
         subscription = ctx.subscription
         if not subscription:
-            subscription = Subscription(user_id=ctx.user_id, plan_code=PRO_CODE, status="active")
+            subscription = Subscription(user_id=ctx.user_id, plan_code=PRO_CODE, status="active", provider=provider)
             db.add(subscription)
             await db.flush()
         # The period comes from our price, never from an interval in the event payload.
         period_end = event_period_end(data, price.paystack_interval)
         current_end = as_utc(subscription.current_period_end)
         subscription.plan_code = PRO_CODE
+        subscription.provider = provider
         subscription.billing_interval = price.interval
         subscription.currency = price.currency
         subscription.status = "active"
@@ -486,10 +521,10 @@ async def apply_provider_event(db, event_name: str, payload: dict) -> str:
         subscription.current_period_end = max(period_end, current_end) if current_end else period_end
         if ctx.checkout:
             ctx.checkout.status = "paid"
-        await ensure_pro_entitlement(db, ctx.user_id, subscription.current_period_end)
+        await ensure_pro_entitlement(db, ctx.user_id, subscription.current_period_end, provider)
         if reference and event_name in {"charge.success", "invoice.update", "invoice.payment_succeeded"}:
             await _upsert_payment(db, reference=reference, values={
-                "user_id": ctx.user_id, "checkout_session_id": ctx.checkout.id if ctx.checkout else None,
+                "provider": provider, "user_id": ctx.user_id, "checkout_session_id": ctx.checkout.id if ctx.checkout else None,
                 "subscription_id": subscription.id, "amount": amount, "currency": currency,
                 "channel": data.get("channel"), "status": "success",
                 "paid_at": parse_provider_datetime(data.get("paid_at")) or parse_provider_datetime(data.get("paidAt")),
@@ -504,7 +539,7 @@ async def apply_provider_event(db, event_name: str, payload: dict) -> str:
             ctx.checkout.status = "failed"
         if reference and (ctx.checkout or ctx.subscription):
             await _upsert_payment(db, reference=reference, values={
-                "user_id": ctx.user_id, "checkout_session_id": ctx.checkout.id if ctx.checkout else None,
+                "provider": provider, "user_id": ctx.user_id, "checkout_session_id": ctx.checkout.id if ctx.checkout else None,
                 "subscription_id": ctx.subscription.id if ctx.subscription else None,
                 "amount": event_amount(data) or (ctx.checkout.amount if ctx.checkout else 0),
                 "currency": event_currency(data) or settings.paystack_currency, "status": "failed", "provider_payload": payload,
@@ -513,6 +548,8 @@ async def apply_provider_event(db, event_name: str, payload: dict) -> str:
 
     if not ctx.subscription:
         return "ignored_unknown_subscription"
+    if subscription_code and ctx.subscription.provider_subscription_ref and ctx.subscription.provider_subscription_ref != subscription_code:
+        return "ignored_unknown_subscription"  # an old subscription's event never stops the current one
     if kind == "not_renew":
         ctx.subscription.status = "non_renewing"
         ctx.subscription.cancel_at_period_end = True
@@ -529,6 +566,38 @@ async def apply_provider_event(db, event_name: str, payload: dict) -> str:
         else:
             entitlement.status = "inactive"
     return "cancelled"
+
+
+class PendingProviderState(Exception):
+    """The provider says the charge is not final yet; keep the event and try again later."""
+
+
+# A non-final charge stops being retried after this long (abandoned checkouts never settle).
+PENDING_EVENT_MAX_AGE = timedelta(days=2)
+
+
+async def apply_stored_event(db, event: PaymentEvent) -> str:
+    """Apply a persisted webhook event for its provider.
+
+    Flutterwave events are verified with Flutterwave's API first (the API being down raises, so
+    the event stays unprocessed and the sweep retries it). Raises PendingProviderState while a
+    charge is not final.
+    """
+    provider = (event.provider or "paystack").lower()
+    if provider != "flutterwave":
+        return await apply_provider_event(db, event.event_type, event.payload or {}, provider="paystack")
+    from .flutterwave import normalise_webhook
+
+    result = await normalise_webhook(event.payload or {})
+    if result.pending:
+        created = as_utc(event.created_at)
+        if created and now_utc() - created > PENDING_EVENT_MAX_AGE:
+            return "ignored_pending_expired"
+        raise PendingProviderState(result.reason)
+    if not result.event:
+        logger.info("flutterwave_event_ignored", extra={"reason": result.reason})
+        return f"ignored_{result.reason or 'event'}"
+    return await apply_provider_event(db, result.event, {"event": result.event, "data": result.data}, provider="flutterwave")
 
 
 def verification_event(result: dict) -> tuple[str | None, str]:
@@ -560,7 +629,15 @@ async def process_payment_event_by_id(event_id: str) -> None:
         event = await db.get(PaymentEvent, event_id)
         if not event or event.processed:
             return
-        await apply_provider_event(db, event.event_type, event.payload)
+        try:
+            await apply_stored_event(db, event)
+        except PendingProviderState:
+            await db.rollback()
+            return  # not final yet: the sweep tries again
+        except Exception:
+            await db.rollback()
+            logger.exception("billing_event_processing_failed", extra={"event_id": event_id})
+            return  # left unprocessed for reprocess_unprocessed_events
         event.processed = True
         await db.commit()
 
@@ -569,32 +646,34 @@ async def reprocess_unprocessed_events(db, *, older_than_seconds: int = 60, limi
     """Retry webhook events whose processing failed or never ran. Safe to run concurrently.
 
     Each event is applied inside its own savepoint, so one bad event does not block the rest.
-    Returns counts: {"processed": n, "failed": m}.
+    Returns counts: {"processed": n, "failed": m, "pending": p}.
     """
     cutoff = now_utc() - timedelta(seconds=older_than_seconds)
     query = select(PaymentEvent).where(PaymentEvent.processed.is_(False)).order_by(PaymentEvent.created_at.asc()).limit(limit).with_for_update(skip_locked=True)
     events = list((await db.scalars(query)).all())
-    processed = failed = 0
+    processed = failed = pending = 0
     for event in events:
         created = as_utc(event.created_at)
         if created and created > cutoff:
             continue
         try:
             async with db.begin_nested():
-                await apply_provider_event(db, event.event_type, event.payload or {})
+                await apply_stored_event(db, event)
                 event.processed = True
             processed += 1
+        except PendingProviderState:
+            pending += 1
         except Exception:
             logger.exception("billing_event_reprocess_failed", extra={"event_id": event.id})
             failed += 1
     await db.commit()
-    return {"processed": processed, "failed": failed}
+    return {"processed": processed, "failed": failed, "pending": pending}
 
 
-async def verify_and_apply_charge(db, payload: dict) -> str:
+async def verify_and_apply_charge(db, payload: dict, provider: str = "paystack") -> str:
     """Apply a Paystack verify response, mapping only final statuses."""
     data = payload.get("data", payload) or {}
     event_name, _ = verification_event(data)
     if not event_name:
         return "pending"
-    return await apply_provider_event(db, event_name, {"event": event_name, "data": data})
+    return await apply_provider_event(db, event_name, {"event": event_name, "data": data}, provider=provider)

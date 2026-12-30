@@ -56,6 +56,25 @@ class Settings(BaseSettings):
     paystack_callback_url: str = ""
     paystack_webhook_url: str = ""
     paystack_request_timeout_seconds: float = 20.0
+    # Flutterwave: the second payment provider. Amounts are the same catalogue as Paystack;
+    # each Flutterwave payment plan (dashboard -> Payment plans) has its own numeric id.
+    flutterwave_secret_key: str = ""
+    flutterwave_public_key: str = ""
+    flutterwave_secret_hash: str = ""  # Settings -> Webhooks "Secret hash"; sent back as verif-hash
+    flutterwave_pro_plan_id: str = ""
+    flutterwave_pro_yearly_plan_id: str = ""
+    flutterwave_pro_usd_plan_id: str = ""
+    flutterwave_pro_usd_yearly_plan_id: str = ""
+    flutterwave_callback_url: str = ""
+    flutterwave_request_timeout_seconds: float = 20.0
+    # Checkout order: the first healthy configured provider takes new checkouts; the next is the
+    # backup. Webhooks, renewals, verification and cancellation work for every configured
+    # provider whether or not it is listed here, so existing subscriptions keep renewing.
+    payment_providers: str = "paystack,flutterwave"
+    # Circuit breaker: after this many consecutive checkout failures a provider is skipped (the
+    # backup goes first) for the cooldown, then tried again.
+    payment_failover_threshold: int = 3
+    payment_failover_cooldown_seconds: int = 120
     billing_reconciliation_enabled: bool = True
     billing_webhook_processing_enabled: bool = True
     resend_api_key: str = ""
@@ -119,6 +138,48 @@ class Settings(BaseSettings):
     @property
     def admin_email_set(self) -> set[str]:
         return {item.strip().lower() for item in self.admin_emails.split(",") if item.strip()}
+
+
+PAYMENT_PROVIDER_NAMES = ("paystack", "flutterwave")
+
+
+def payment_provider_order(current: Settings) -> list[str]:
+    """PAYMENT_PROVIDERS as a de-duplicated list of known provider names, in preference order."""
+    order: list[str] = []
+    for name in (current.payment_providers or "").split(","):
+        name = name.strip().lower()
+        if name in PAYMENT_PROVIDER_NAMES and name not in order:
+            order.append(name)
+    return order
+
+
+def validate_payment_config(current: Settings) -> None:
+    """Production billing: at least one listed provider takes checkouts, and every provider with
+    a secret key is complete (a half-configured backup would fail at the worst moment)."""
+    unknown = [n.strip() for n in (current.payment_providers or "").split(",") if n.strip() and n.strip().lower() not in PAYMENT_PROVIDER_NAMES]
+    if unknown:
+        raise RuntimeError(f"PAYMENT_PROVIDERS has unknown providers: {', '.join(unknown)}")
+    configured = {"paystack": bool(current.paystack_secret_key), "flutterwave": bool(current.flutterwave_secret_key)}
+    if not any(configured[name] for name in payment_provider_order(current)):
+        raise RuntimeError("Production requires PAYSTACK_SECRET_KEY or FLUTTERWAVE_SECRET_KEY for a provider listed in PAYMENT_PROVIDERS")
+    if configured["paystack"]:
+        if not (current.paystack_pro_plan_code or current.paystack_plus_plan_code):
+            raise RuntimeError("Production requires PAYSTACK_PRO_PLAN_CODE for the Twual Pro plan")
+        if not current.paystack_pro_yearly_plan_code:
+            raise RuntimeError("Production requires PAYSTACK_PRO_YEARLY_PLAN_CODE for yearly Twual Pro")
+        if bool(current.paystack_pro_usd_plan_code) != bool(current.paystack_pro_usd_yearly_plan_code):
+            raise RuntimeError("Set both PAYSTACK_PRO_USD_PLAN_CODE and PAYSTACK_PRO_USD_YEARLY_PLAN_CODE, or neither")
+    if configured["flutterwave"]:
+        if len(current.flutterwave_secret_hash) < 32:
+            raise RuntimeError("Production requires FLUTTERWAVE_SECRET_HASH (32+ random characters) to verify Flutterwave webhooks")
+        if not current.flutterwave_pro_plan_id:
+            raise RuntimeError("Production requires FLUTTERWAVE_PRO_PLAN_ID for the Twual Pro plan")
+        if not current.flutterwave_pro_yearly_plan_id:
+            raise RuntimeError("Production requires FLUTTERWAVE_PRO_YEARLY_PLAN_ID for yearly Twual Pro")
+        if bool(current.flutterwave_pro_usd_plan_id) != bool(current.flutterwave_pro_usd_yearly_plan_id):
+            raise RuntimeError("Set both FLUTTERWAVE_PRO_USD_PLAN_ID and FLUTTERWAVE_PRO_USD_YEARLY_PLAN_ID, or neither")
+    elif current.flutterwave_secret_hash or current.flutterwave_pro_plan_id:
+        raise RuntimeError("Flutterwave settings are present but FLUTTERWAVE_SECRET_KEY is missing")
 
 
 @lru_cache
@@ -206,14 +267,7 @@ def validate_production_config(settings: Settings | None = None) -> None:
     for name in ("resend_from_email", "resend_notifications_from_email"):
         if not _domain_allowed(_email_domain(getattr(current, name)), current.resend_allowed_domains):
             raise RuntimeError(f"{name.upper()} must send from {current.resend_allowed_domains} (or set RESEND_ALLOWED_DOMAINS)")
-    if not current.paystack_secret_key:
-        raise RuntimeError("Production requires PAYSTACK_SECRET_KEY for billing webhooks")
-    if not (current.paystack_pro_plan_code or current.paystack_plus_plan_code):
-        raise RuntimeError("Production requires PAYSTACK_PRO_PLAN_CODE for the Twual Pro plan")
-    if not current.paystack_pro_yearly_plan_code:
-        raise RuntimeError("Production requires PAYSTACK_PRO_YEARLY_PLAN_CODE for yearly Twual Pro")
-    if bool(current.paystack_pro_usd_plan_code) != bool(current.paystack_pro_usd_yearly_plan_code):
-        raise RuntimeError("Set both PAYSTACK_PRO_USD_PLAN_CODE and PAYSTACK_PRO_USD_YEARLY_PLAN_CODE, or neither")
+    validate_payment_config(current)
     if current.metrics_enabled and not current.metrics_token:
         raise RuntimeError("Production requires METRICS_TOKEN when METRICS_ENABLED is true")
     if not current.clamav_host:
