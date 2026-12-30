@@ -11,3 +11,5 @@ ingestion-cache/
 dist/
 build/
 *.egg-info/
+.env.*
+!.env.example
