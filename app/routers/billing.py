@@ -74,6 +74,18 @@ from .common import is_expired
 
 router = APIRouter()
 logger = logging.getLogger("twual.billing")
+# Real provider webhooks are a few KB; anything far larger is refused before parsing.
+MAX_WEBHOOK_BYTES = 256 * 1024
+
+
+async def _webhook_body(request: Request) -> bytes:
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > MAX_WEBHOOK_BYTES:
+        raise HTTPException(status_code=413, detail="Payment webhook body is too large")
+    body = await request.body()
+    if len(body) > MAX_WEBHOOK_BYTES:
+        raise HTTPException(status_code=413, detail="Payment webhook body is too large")
+    return body
 
 
 def price_response(price: Price, monthly_for_currency: int | None = None, available: bool | None = None) -> BillingPriceResponse:
@@ -171,13 +183,16 @@ async def billing_checkout(payload: BillingCheckoutRequest, user: User = Depends
         await db.flush()
         metadata = {"user_id": user.id, "product": PRO_CODE, "checkout_session_id": session.id, "interval": price.interval, "currency": price.currency}
         try:
-            checkout = await client_for(provider).initialize_transaction(email=user.email, amount=session.amount, currency=session.currency, plan_code=price.plan_for(provider), metadata=metadata, callback_url=callback_url(provider), reference=reference, customer_name=user.full_name)
+            checkout = await client_for(provider).initialize_transaction(email=user.email, amount=session.amount, currency=session.currency, plan_code=price.plan_for(provider), metadata=metadata, callback_url=callback_url(provider), reference=reference, customer_name=(user.full_name or "").strip()[:100] or None)
             if not checkout.get("authorization_url"):
                 raise ProviderError(f"{label(provider)} did not return a checkout URL", provider=provider, retryable=True)
         except Exception as exc:  # noqa: BLE001 - any provider failure fails over to the next one
             session.status = "failed"
             session.provider_response = {"error": str(exc)[:500]}
-            breaker.record_failure(provider, str(exc))
+            # Only outages trip the breaker, so one Runner's rejected request (a 4xx) cannot push
+            # a provider to the back of the line for everyone; checkout still fails over.
+            if not isinstance(exc, ProviderError) or exc.retryable:
+                breaker.record_failure(provider, str(exc))
             attempts.append(provider)
             await db.commit()
             logger.warning("billing_checkout_provider_failed", extra={"provider": provider, "error": str(exc)[:300]})
@@ -311,7 +326,7 @@ async def entitlements(user: User = Depends(current_user), db: AsyncSession = De
 
 @router.post("/billing/paystack/webhook", status_code=202)
 async def paystack_webhook(request: Request, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db)) -> dict[str, str]:
-    body = await request.body()
+    body = await _webhook_body(request)
     if not verify_paystack_signature(body, request.headers.get("x-paystack-signature")):
         raise HTTPException(status_code=401, detail="Invalid payment signature")
     try:
@@ -347,7 +362,7 @@ async def flutterwave_webhook(request: Request, background_tasks: BackgroundTask
     Flutterwave treats anything but HTTP 200 as a failed delivery and retries."""
     if not verify_flutterwave_hash(request.headers.get("verif-hash")):
         raise HTTPException(status_code=401, detail="Invalid payment signature")
-    body = await request.body()
+    body = await _webhook_body(request)
     try:
         payload = json.loads(body)
     except json.JSONDecodeError as exc:

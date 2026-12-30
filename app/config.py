@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     # Twual is a product of this company: both checkouts say "billed by" it, and it is the name
     # Runners may see on their bank statement. BILLING_LOGO_URL defaults to the Twual app icon.
     billing_company_name: str = "Lumicoria"
+    # Production refuses test-mode payment keys: a test checkout "paid" with a test card would
+    # otherwise grant real Pro. Set true only on a staging deployment that runs APP_ENV=production.
+    payment_allow_test_keys: bool = False
     billing_logo_url: str = ""
     # Circuit breaker: after this many consecutive checkout failures a provider is skipped (the
     # backup goes first) for the cooldown, then tried again.
@@ -164,6 +167,11 @@ def validate_payment_config(current: Settings) -> None:
     if unknown:
         raise RuntimeError(f"PAYMENT_PROVIDERS has unknown providers: {', '.join(unknown)}")
     configured = {"paystack": bool(current.paystack_secret_key), "flutterwave": bool(current.flutterwave_secret_key)}
+    if not current.payment_allow_test_keys:
+        if configured["paystack"] and not current.paystack_secret_key.startswith("sk_live_"):
+            raise RuntimeError("Production requires a live PAYSTACK_SECRET_KEY (sk_live_...); test keys would grant Pro for test cards. Set PAYMENT_ALLOW_TEST_KEYS=true only on staging")
+        if configured["flutterwave"] and (not current.flutterwave_secret_key.startswith("FLWSECK-") or "TEST" in current.flutterwave_secret_key.upper()):
+            raise RuntimeError("Production requires a live FLUTTERWAVE_SECRET_KEY (FLWSECK-...); test keys would grant Pro for test cards. Set PAYMENT_ALLOW_TEST_KEYS=true only on staging")
     if not any(configured[name] for name in payment_provider_order(current)):
         raise RuntimeError("Production requires PAYSTACK_SECRET_KEY or FLUTTERWAVE_SECRET_KEY for a provider listed in PAYMENT_PROVIDERS")
     if configured["paystack"]:

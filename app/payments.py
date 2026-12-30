@@ -178,3 +178,72 @@ async def verify_reference(provider: str, reference: str) -> tuple[str | None, d
         raise ReferenceMismatch(reference)
     event_name, status = verification_event(result)
     return event_name, result, status, str(result.get("id")) if result.get("id") is not None else None
+
+
+# Intervals each provider may report for our two billing intervals.
+_PROVIDER_INTERVALS = {
+    PAYSTACK: {"month": {"monthly"}, "year": {"annually", "yearly"}},
+    FLUTTERWAVE: {"month": {"monthly"}, "year": {"yearly", "annually"}},
+}
+
+
+def _plan_problems(provider: str, price, plan: dict) -> tuple[dict, list[str]]:
+    from .flutterwave import to_minor
+
+    if provider == PAYSTACK:
+        amount = plan.get("amount")
+        found_amount = int(amount) if isinstance(amount, (int, float)) or str(amount).isdigit() else None
+        inactive = bool(plan.get("is_deleted") or plan.get("is_archived"))
+    else:
+        found_amount = to_minor(plan.get("amount"))
+        inactive = str(plan.get("status") or "active").lower() not in {"active"}
+    found = {
+        "name": plan.get("name"),
+        "amount_minor": found_amount,
+        "currency": str(plan.get("currency") or "").upper() or None,
+        "interval": str(plan.get("interval") or "").lower() or None,
+        "active": not inactive,
+    }
+    problems: list[str] = []
+    if found["amount_minor"] != price.amount_minor:
+        from .billing import format_minor
+
+        shown = format_minor(found["amount_minor"], price.currency) if found["amount_minor"] is not None else "missing"
+        problems.append(f"amount is {shown} but Twual charges {format_minor(price.amount_minor, price.currency)}")
+    if found["currency"] != price.currency:
+        problems.append(f"currency is {found['currency']} but should be {price.currency}")
+    if found["interval"] not in _PROVIDER_INTERVALS[provider][price.interval]:
+        problems.append(f"interval is {found['interval']} but should be {min(_PROVIDER_INTERVALS[provider][price.interval])}")
+    if inactive:
+        problems.append("plan is not active")
+    return found, problems
+
+
+async def check_plans(db) -> list[dict]:
+    """Fetch every configured plan from its provider and compare it with Twual's catalogue.
+
+    A plan with the wrong amount, currency or interval would charge Runners the wrong price or
+    have its renewals rejected, so this is the check to run after creating plans.
+    """
+    from .billing import pro_prices
+
+    rows: list[dict] = []
+    for price in await pro_prices(db):
+        for provider in PAYMENT_PROVIDER_NAMES:
+            plan_id = price.plan_for(provider)
+            row = {"provider": provider, "interval": price.interval, "currency": price.currency, "plan": plan_id, "expected_amount_minor": price.amount_minor}
+            if not provider_configured(provider):
+                rows.append(row | {"status": "provider_not_configured", "ok": True, "problems": []})
+                continue
+            if not plan_id:
+                optional = price.currency == "USD"
+                rows.append(row | {"status": "not_set", "ok": optional, "problems": [] if optional else ["plan is not set"]})
+                continue
+            try:
+                plan = await client_for(provider).fetch_plan(plan_id)
+            except (ProviderError, ValueError) as exc:
+                rows.append(row | {"status": "error", "ok": False, "problems": [f"could not fetch the plan: {str(exc)[:200]}"]})
+                continue
+            found, problems = _plan_problems(provider, price, plan)
+            rows.append(row | {"status": "checked", "found": found, "ok": not problems, "problems": problems})
+    return rows

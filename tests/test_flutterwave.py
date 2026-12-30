@@ -520,3 +520,79 @@ async def test_paystack_checkout_says_billed_by_parent_company(monkeypatch) -> N
     assert body["plan"] == "PLN_m" and body["metadata"]["user_id"] == "u1"
     fields = {field["variable_name"]: field["value"] for field in body["metadata"]["custom_fields"]}
     assert fields == {"product": "Twual Pro", "billed_by": "Lumicoria, the company behind Twual"}
+
+
+# --- Guards ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"flutterwave_secret_key": "FLWSECK_TEST-abc"},
+        {"flutterwave_secret_key": "FLWSECK-abc-TEST"},
+        {"payment_providers": "paystack,flutterwave", "paystack_secret_key": "sk_test_abc", "paystack_pro_plan_code": "PLN_m", "paystack_pro_yearly_plan_code": "PLN_y"},
+    ],
+)
+def test_production_refuses_test_payment_keys(overrides) -> None:
+    with pytest.raises(RuntimeError, match="live"):
+        validate_payment_config(_config(**overrides))
+    validate_payment_config(_config(**overrides, payment_allow_test_keys=True))  # staging opt-in
+
+
+def test_oversized_webhooks_are_refused(flw, monkeypatch) -> None:
+    monkeypatch.setattr(get_settings(), "paystack_secret_key", "whsec-test")
+    big = json.dumps({"event": "charge.completed", "data": {"id": 1, "pad": "x" * 300_000}}).encode()
+    with TestClient(app) as client:
+        assert client.post(WEBHOOK, content=big, headers={"verif-hash": HASH}).status_code == 413
+        signature = hmac.new(b"whsec-test", big, hashlib.sha512).hexdigest()
+        assert client.post("/api/v1/billing/paystack/webhook", content=big, headers={"x-paystack-signature": signature}).status_code == 413
+
+
+def test_rejected_requests_fail_over_without_tripping_the_breaker(flw, monkeypatch) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "paystack_secret_key", "sk_test_x")
+    monkeypatch.setattr(settings, "payment_providers", "paystack,flutterwave")
+    monkeypatch.setattr(settings, "payment_failover_threshold", 1)
+
+    async def rejected(self, **kwargs):
+        raise ProviderError("paystack returned HTTP 400: Invalid email", provider="paystack", status_code=400)
+
+    monkeypatch.setattr(PaystackProvider, "initialize_transaction", rejected)
+    with TestClient(app) as client:
+        headers, _ = register(client)
+        response = client.post("/api/v1/billing/checkout", json={"plan": "twual_pro"}, headers=headers)
+        assert response.status_code == 200 and response.json()["provider"] == "flutterwave"
+    assert not breaker.is_open("paystack")
+
+
+def test_admin_plan_check_compares_with_catalogue(flw, monkeypatch) -> None:
+    from sqlalchemy import update
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "paystack_secret_key", "sk_test_x")
+    for name, value in {"paystack_pro_plan_code": "PLN_m", "paystack_pro_yearly_plan_code": "PLN_y", "paystack_pro_usd_plan_code": "", "paystack_pro_usd_yearly_plan_code": ""}.items():
+        monkeypatch.setattr(settings, name, value)
+    paystack_plans = {"PLN_m": {"name": "Twual Pro (Monthly)", "amount": 99900, "currency": "NGN", "interval": "monthly"}, "PLN_y": {"name": "Twual Pro (Yearly)", "amount": 1138900, "currency": "NGN", "interval": "monthly"}}
+    flutterwave_plans = {"101": {"name": "Twual Pro (Monthly)", "amount": 999, "currency": "NGN", "interval": "monthly", "status": "active"}, "102": {"name": "Twual Pro (Yearly)", "amount": 11389, "currency": "NGN", "interval": "yearly", "status": "active"}, "103": {"amount": 0.99, "currency": "USD", "interval": "monthly", "status": "active"}, "104": {"amount": 11.29, "currency": "NGN", "interval": "yearly", "status": "cancelled"}}
+
+    async def paystack_plan(self, code):
+        return paystack_plans[code]
+
+    async def flutterwave_plan(self, plan_id):
+        return flutterwave_plans[str(plan_id)]
+
+    monkeypatch.setattr(PaystackProvider, "fetch_plan", paystack_plan)
+    monkeypatch.setattr(FlutterwaveProvider, "fetch_plan", flutterwave_plan)
+    with TestClient(app) as client:
+        headers, user_id = register(client)
+        assert client.post("/api/v1/admin/billing/plans/check", headers=headers).status_code == 403
+        run_db(client, lambda db: db.execute(update(User).where(User.id == user_id).values(role="admin")))
+        body = client.post("/api/v1/admin/billing/plans/check", headers=headers).json()
+    assert body["ok"] is False
+    rows = {(row["provider"], row["interval"], row["currency"]): row for row in body["plans"]}
+    assert rows[("paystack", "month", "NGN")]["ok"]
+    assert any("interval" in problem for problem in rows[("paystack", "year", "NGN")]["problems"])
+    assert rows[("paystack", "month", "USD")]["status"] == "not_set" and rows[("paystack", "month", "USD")]["ok"]
+    assert rows[("flutterwave", "month", "NGN")]["ok"] and rows[("flutterwave", "year", "NGN")]["ok"] and rows[("flutterwave", "month", "USD")]["ok"]
+    usd_year = rows[("flutterwave", "year", "USD")]["problems"]
+    assert any("currency" in problem for problem in usd_year) and "plan is not active" in usd_year

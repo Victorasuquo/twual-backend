@@ -263,7 +263,7 @@ def production(**overrides) -> Settings:
         "storage_access_key": "access",
         "storage_secret_key": "secret",
         "resend_api_key": "re_test",
-        "paystack_secret_key": "sk_test",
+        "paystack_secret_key": "sk_live_test_fixture",
         "paystack_pro_plan_code": "PLN_pro",
         "paystack_pro_yearly_plan_code": "PLN_pro_year",
         "metrics_token": "metrics-token",

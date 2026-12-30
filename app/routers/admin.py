@@ -63,6 +63,7 @@ from ..orgs import audit as audit_org
 from ..payments import (
     ReferenceMismatch,
     breaker,
+    check_plans,
     checkout_providers,
     provider_configured,
     verify_reference,
@@ -845,6 +846,16 @@ async def billing_admin_events(reference: str | None = Query(default=None), _: U
         query = query.where(PaymentEvent.payload["data"]["reference"].as_string() == reference)
     events = await db.scalars(query)
     return [{"id": event.id, "provider_event_id": event.provider_event_id, "event_type": event.event_type, "processed": event.processed, "created_at": event.created_at} for event in events.all()]
+
+
+@router.post("/admin/billing/plans/check")
+async def billing_admin_check_plans(user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict:
+    """Ask Paystack and Flutterwave for every configured plan and compare it with Twual's prices."""
+    rows = await check_plans(db)
+    ok = all(row["ok"] for row in rows)
+    db.add(AuditLog(actor_id=user.id, action="billing.plans_check", entity_type="billing", entity_id="plans", metadata_json={"ok": ok, "problems": sum(len(row["problems"]) for row in rows)}))
+    await db.commit()
+    return {"ok": ok, "plans": rows}
 
 
 @router.post("/admin/billing/reconcile/{reference}")

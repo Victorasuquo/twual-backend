@@ -121,6 +121,9 @@ class PaystackProvider:
     async def disable_subscription(self, subscription_code: str, email_token: str | None = None) -> dict:
         return await self.cancel_subscription(subscription_code, email_token)
 
+    async def fetch_plan(self, plan_code: str) -> dict:
+        return await self._request("GET", f"/plan/{plan_code}")
+
     async def fetch_webhook_event(self, reference: str) -> dict:
         return await self.verify_transaction(reference)
 
@@ -196,6 +199,9 @@ class FlutterwaveProvider:
 
     async def verify_by_reference(self, reference: str) -> dict:
         return (await self._request("GET", "/transactions/verify_by_reference", params={"tx_ref": reference})).get("data") or {}
+
+    async def fetch_plan(self, plan_id: str) -> dict:
+        return (await self._request("GET", f"/payment-plans/{int(plan_id)}")).get("data") or {}
 
     async def list_subscriptions(self, **filters) -> list[dict]:
         params = {key: value for key, value in filters.items() if value not in (None, "")}

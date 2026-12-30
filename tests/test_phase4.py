@@ -20,7 +20,7 @@ def production_settings(**overrides) -> Settings:
         "storage_access_key": "access",
         "storage_secret_key": "secret",
         "resend_api_key": "re_test",
-        "paystack_secret_key": "sk_test",
+        "paystack_secret_key": "sk_live_test_fixture",
         "clamav_host": "clamav.example.com",
     }
     values.update(overrides)
