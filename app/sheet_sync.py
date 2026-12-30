@@ -83,7 +83,10 @@ class ParsedSheetRow:
 def public_csv_url(settings: Settings) -> str:
     return (
         f"https://docs.google.com/spreadsheets/d/{settings.google_sheets_spreadsheet_id}"
-        f"/gviz/tq?tqx=out:csv&sheet={quote(settings.google_sheets_opportunities_tab)}"
+        # headers=1: without it Google guesses the header row count and, on a sheet with mixed
+        # column types, glues many data rows into the header ("Opportunity ID TWUAL-2026-0001 ..."),
+        # which made every sync fail with "missing columns".
+        f"/gviz/tq?tqx=out:csv&headers=1&sheet={quote(settings.google_sheets_opportunities_tab)}"
     )
 
 
