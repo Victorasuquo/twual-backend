@@ -71,6 +71,10 @@ class Settings(BaseSettings):
     # backup. Webhooks, renewals, verification and cancellation work for every configured
     # provider whether or not it is listed here, so existing subscriptions keep renewing.
     payment_providers: str = "paystack,flutterwave"
+    # Twual is a product of this company: both checkouts say "billed by" it, and it is the name
+    # Runners may see on their bank statement. BILLING_LOGO_URL defaults to the Twual app icon.
+    billing_company_name: str = "Lumicoria"
+    billing_logo_url: str = ""
     # Circuit breaker: after this many consecutive checkout failures a provider is skipped (the
     # backup goes first) for the cooldown, then tried again.
     payment_failover_threshold: int = 3

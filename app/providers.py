@@ -91,7 +91,12 @@ class PaystackProvider:
         return body.get("data", body)
 
     async def initialize_transaction(self, *, email: str, amount: int, currency: str, plan_code: str | None, metadata: dict, callback_url: str, reference: str | None = None, customer_name: str | None = None) -> dict:
-        payload = {"email": email, "amount": amount, "currency": currency, "metadata": metadata, "callback_url": callback_url}
+        # custom_fields show on the Paystack receipt and dashboard next to the payment.
+        paystack_metadata = {**metadata, "custom_fields": [
+            {"display_name": "Product", "variable_name": "product", "value": "Twual Pro"},
+            {"display_name": "Billed by", "variable_name": "billed_by", "value": f"{billing_company()}, the company behind Twual"},
+        ]}
+        payload = {"email": email, "amount": amount, "currency": currency, "metadata": paystack_metadata, "callback_url": callback_url}
         if plan_code:
             payload["plan"] = plan_code
         if reference:
@@ -118,6 +123,15 @@ class PaystackProvider:
 
     async def fetch_webhook_event(self, reference: str) -> dict:
         return await self.verify_transaction(reference)
+
+
+def billing_company() -> str:
+    return get_settings().billing_company_name.strip() or "Twual"
+
+
+def billing_logo() -> str:
+    settings = get_settings()
+    return settings.billing_logo_url or f"{settings.frontend_url.rstrip('/')}/icons/icon-512.png"
 
 
 def flutterwave_amount(amount_minor: int) -> int | float:
@@ -165,7 +179,7 @@ class FlutterwaveProvider:
             "currency": currency,
             "redirect_url": callback_url,
             "customer": {"email": email, **({"name": customer_name} if customer_name else {})},
-            "customizations": {"title": "Twual Pro"},
+            "customizations": {"title": "Twual Pro", "description": f"Twual Pro, billed by {billing_company()}", "logo": billing_logo()},
             "meta": {key: str(value) for key, value in metadata.items()},
             "session_duration": 120,  # minutes; matches the checkout session lifetime
         }

@@ -178,6 +178,8 @@ async def test_provider_sends_major_units_plan_and_maps_errors(monkeypatch) -> N
         body = json.loads(seen[0].content)
         assert body["amount"] == 11389 and body["payment_plan"] == 102 and body["tx_ref"] == "twual_ref"
         assert body["currency"] == "NGN" and body["customer"] == {"email": "r@example.com", "name": "Runner"}
+        assert body["customizations"]["title"] == "Twual Pro" and body["customizations"]["description"] == "Twual Pro, billed by Lumicoria"
+        assert body["customizations"]["logo"].endswith("/icons/icon-512.png")
         assert seen[0].headers["authorization"] == "Bearer FLWSECK_TEST-abc"
         with pytest.raises(ProviderError) as down:
             await provider.verify_by_reference("twual_ref")
@@ -502,3 +504,19 @@ def test_admin_health_lists_both_providers(flw, monkeypatch) -> None:
         assert providers["flutterwave"]["plans"] == {"month_ngn": True, "year_ngn": True, "month_usd": True, "year_usd": True}
         assert providers["paystack"]["consecutive_failures"] == 1 and "502" in providers["paystack"]["last_error"]
         assert "sk_test_x" not in health.text and HASH not in health.text
+
+
+async def test_paystack_checkout_says_billed_by_parent_company(monkeypatch) -> None:
+    monkeypatch.setattr(get_settings(), "paystack_secret_key", "sk_test_x")
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"status": True, "data": {"authorization_url": "https://checkout.paystack.com/abc", "reference": "r1"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        await PaystackProvider(http).initialize_transaction(email="r@example.com", amount=99900, currency="NGN", plan_code="PLN_m", metadata={"user_id": "u1"}, callback_url="https://twual.com/app/billing/result", reference="r1")
+    body = json.loads(seen[0].content)
+    assert body["plan"] == "PLN_m" and body["metadata"]["user_id"] == "u1"
+    fields = {field["variable_name"]: field["value"] for field in body["metadata"]["custom_fields"]}
+    assert fields == {"product": "Twual Pro", "billed_by": "Lumicoria, the company behind Twual"}
