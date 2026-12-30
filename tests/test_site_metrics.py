@@ -89,6 +89,35 @@ def test_endpoint_refreshes_once_when_empty_then_serves_cache(monkeypatch) -> No
         site_metrics.reset_cooldown()
         fresh = client.get("/api/v1/public/site-metrics")
         assert fresh.json()["source"] == "sheet" and len(fresh.json()["lines"]) == 3
-        assert fresh.headers["cache-control"] == "public, max-age=3600, stale-while-revalidate=86400"
+        assert fresh.headers["cache-control"] == "public, max-age=300, stale-while-revalidate=3600"
         cached = client.get("/api/v1/public/site-metrics").json()
         assert cached["source"] == "cache" and cached["fetched_at"] and len(handler.urls) == 1
+
+
+
+def test_stale_lines_refresh_in_the_background(monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import update
+
+    from app.models import SiteMetricLine
+
+    with TestClient(app) as client:
+        client.portal.call(clear)
+        site_metrics.reset_cooldown()
+        good, handler = transport()
+        monkeypatch.setattr(site_metrics, "sheet_transport", good)
+        assert len(client.get("/api/v1/public/site-metrics").json()["lines"]) == 3  # first fill
+        calls = len(handler.urls)
+        client.get("/api/v1/public/site-metrics")
+        assert len(handler.urls) == calls  # fresh lines: no refetch
+
+        async def age(db):
+            await db.execute(update(SiteMetricLine).values(fetched_at=datetime.now(timezone.utc) - timedelta(hours=2)))
+        from tests.helpers_runner import run_db
+        run_db(client, age)
+        stale = client.get("/api/v1/public/site-metrics")
+        assert stale.json()["source"] == "cache" and len(stale.json()["lines"]) == 3  # served at once
+        assert len(handler.urls) == calls + 1  # and refreshed after the response
+        client.get("/api/v1/public/site-metrics")
+        assert len(handler.urls) == calls + 1  # cooldown: not again straight away

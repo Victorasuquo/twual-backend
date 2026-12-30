@@ -848,6 +848,20 @@ async def billing_admin_events(reference: str | None = Query(default=None), _: U
     return [{"id": event.id, "provider_event_id": event.provider_event_id, "event_type": event.event_type, "processed": event.processed, "created_at": event.created_at} for event in events.all()]
 
 
+@router.post("/admin/site-metrics/refresh")
+async def admin_refresh_site_metrics(user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict:
+    """Re-read the landing rotator lines from the Google Sheet now (after editing the sheet)."""
+    from ..site_metrics import refresh_site_metrics, stored_lines
+
+    lines = await refresh_site_metrics(db)
+    if not lines:
+        raise HTTPException(status_code=502, detail="Could not read the Website Metrics sheet. The previous lines are still showing.")
+    _, fetched_at = await stored_lines(db)
+    db.add(AuditLog(actor_id=user.id, action="site_metrics.refresh", entity_type="site_metrics", entity_id="lines", metadata_json={"lines": len(lines)}))
+    await db.commit()
+    return {"lines": lines, "fetched_at": fetched_at}
+
+
 @router.post("/admin/billing/plans/check")
 async def billing_admin_check_plans(user: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> dict:
     """Ask Paystack and Flutterwave for every configured plan and compare it with Twual's prices."""

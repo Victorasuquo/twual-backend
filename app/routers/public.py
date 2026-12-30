@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,7 +35,7 @@ from ..schemas import (
     ShareResolveResponse,
     SiteMetricsResponse,
 )
-from ..site_metrics import site_metrics
+from ..site_metrics import is_stale, refresh_if_due, site_metrics
 from ..storage import public_url
 from .common import opportunity_payload
 
@@ -229,9 +229,11 @@ async def og_meta(code: str, response: Response, kind: str = Query(default="shar
 
 
 @router.get("/public/site-metrics", response_model=SiteMetricsResponse)
-async def public_site_metrics(response: Response, db: AsyncSession = Depends(get_db)) -> SiteMetricsResponse:
+async def public_site_metrics(response: Response, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db)) -> SiteMetricsResponse:
     data = await site_metrics(db)
-    response.headers["Cache-Control"] = "public, max-age=3600, stale-while-revalidate=86400" if data["lines"] else "public, max-age=300"
+    if data["lines"] and is_stale(data["fetched_at"]):
+        background_tasks.add_task(refresh_if_due)  # serve now, refresh for the next visitor
+    response.headers["Cache-Control"] = "public, max-age=300, stale-while-revalidate=3600"
     return SiteMetricsResponse(**data)
 
 

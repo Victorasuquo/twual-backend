@@ -460,5 +460,5 @@ def test_beat_schedule_uses_lagos_crontab() -> None:
     assert schedule["application-reminders-daily"]["schedule"].hour == {18}
     assert schedule["quota-reset-nudge-daily"]["schedule"].minute == {30}
     assert schedule["enforce-retention-daily"]["schedule"].hour == {2}
-    assert schedule["refresh-site-metrics-daily"]["schedule"].hour == {3}
+    assert schedule["refresh-site-metrics"]["schedule"].minute == {0, 30}
 

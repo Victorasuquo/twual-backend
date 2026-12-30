@@ -11,7 +11,7 @@ import csv
 import io
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 import httpx
@@ -26,6 +26,11 @@ logger = logging.getLogger("twual.site_metrics")
 MAX_LINES = 50
 MAX_LINE_CHARS = 300
 ON_DEMAND_COOLDOWN_SECONDS = 600
+# Lines older than this are refreshed in the background after the response (the beat job also
+# refreshes every 30 minutes), so a new line in the Sheet shows up within about half an hour.
+STALE_AFTER = timedelta(minutes=30)
+BACKGROUND_COOLDOWN_SECONDS = 300
+_last_background_attempt: float = 0.0
 _last_on_demand_attempt: float = 0.0
 # Tests inject an httpx.MockTransport here; production leaves it None.
 sheet_transport: httpx.AsyncBaseTransport | None = None
@@ -119,7 +124,25 @@ async def site_metrics(db: AsyncSession) -> dict:
     return {"lines": [], "fetched_at": None, "source": "cache"}
 
 
+def is_stale(fetched_at: datetime | None) -> bool:
+    return fetched_at is None or datetime.now(timezone.utc) - fetched_at > STALE_AFTER
+
+
+async def refresh_if_due() -> None:
+    """Background refresh after a request served stale lines; at most once per 5 minutes."""
+    global _last_background_attempt
+    now = time.monotonic()
+    if _last_background_attempt and now - _last_background_attempt < BACKGROUND_COOLDOWN_SECONDS:
+        return
+    _last_background_attempt = now
+    from .db import SessionLocal
+
+    async with SessionLocal() as db:
+        await refresh_site_metrics(db)
+
+
 def reset_cooldown() -> None:
     """Test hook."""
-    global _last_on_demand_attempt
+    global _last_on_demand_attempt, _last_background_attempt
     _last_on_demand_attempt = 0.0
+    _last_background_attempt = 0.0

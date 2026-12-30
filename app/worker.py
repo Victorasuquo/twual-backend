@@ -69,7 +69,7 @@ celery_app.conf.update(
     beat_schedule={
         "expire-opportunities-hourly": {"task": "app.worker.expire_opportunities", "schedule": crontab(minute=5)},
         "enforce-retention-daily": {"task": "app.worker.enforce_retention", "schedule": crontab(hour=2, minute=0)},
-        "refresh-site-metrics-daily": {"task": "app.worker.refresh_site_metrics", "schedule": crontab(hour=3, minute=0)},
+        "refresh-site-metrics": {"task": "app.worker.refresh_site_metrics", "schedule": crontab(minute="*/30")},
         "reprocess-billing-events": {"task": "app.worker.reprocess_billing_events", "schedule": crontab(minute="*/10")},
         "run-ingestion-daily": {"task": "app.worker.run_ingestion", "schedule": crontab(hour=4, minute=0)},
         "weekly-digest-monday": {"task": "app.worker.send_weekly_digest", "schedule": crontab(hour=7, minute=0, day_of_week="mon")},
