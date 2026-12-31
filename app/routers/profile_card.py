@@ -18,19 +18,20 @@ from ..images import ImageRejected, process_image
 from ..malware import scan_upload
 from ..models import Lock, Move, OpportunityView, RunnerProfile, User, WatchSession
 from ..storage import store_public_object
+from ..text_safety import PersonName, free_text
 
 router = APIRouter()
 ACTIVE_MOVES = ("planned", "started", "in_progress")
 
 
 class ProfileCardUpdate(BaseModel):
-    full_name: str | None = Field(default=None, min_length=1, max_length=160)
+    full_name: PersonName | None = None
     bio: str | None = Field(default=None, max_length=280)
 
-    @field_validator("full_name", "bio")
+    @field_validator("bio")
     @classmethod
     def _tidy(cls, value: str | None) -> str | None:
-        return " ".join(value.split()) if value is not None else None
+        return free_text(value) if value is not None else None
 
 
 async def card_payload(db: AsyncSession, user: User) -> dict:

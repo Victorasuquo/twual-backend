@@ -39,6 +39,7 @@ from ..schemas import (
     MoveResponse,
     MoveStepResponse,
     OpportunityEventCreate,
+    OpportunityPage,
     OpportunityResponse,
     TrackerItem,
     TrackerResponse,
@@ -47,9 +48,13 @@ from ..schemas import (
     TrustReportResponse,
 )
 from ..services import fit_details, nationality_matches, profile_country
+from ..text_safety import like_pattern
 from .common import (
+    MAX_PAGE,
+    PageParams,
     load_organisations,
     opportunity_payload,
+    paginate,
     record_line_event,
     teaser_payload,
 )
@@ -62,8 +67,7 @@ QUOTA_DETAIL = "You have opened today's free opportunities. Upgrade to Twual Pro
 
 
 def _like(value: str) -> str:
-    escaped = value.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"%{escaped}%"
+    return like_pattern(value)
 
 
 def visible_opportunities():
@@ -130,7 +134,7 @@ async def line(
     deadline_within_days: int | None = Query(default=None, ge=1, le=365),
     effort: str | None = Query(default=None, max_length=40),
     offset: int = Query(default=0, ge=0, le=CANDIDATE_CAP),
-    limit: int = Query(default=20, ge=1, le=50),
+    limit: int = Query(default=MAX_PAGE, ge=1, le=MAX_PAGE),  # 20 per request; the app loads more on scroll
     user: User = Depends(current_user),
     db: AsyncSession = Depends(get_db),
 ) -> LineResponse:
@@ -283,15 +287,13 @@ async def lock(opportunity_id: str, user: User = Depends(current_user), db: Asyn
     return {"status": "locked", "opportunity_id": item.id}
 
 
-@router.get("/locker", response_model=list[OpportunityResponse])
-async def locker(user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> list[OpportunityResponse]:
-    result = await db.scalars(
-        select(Opportunity).join(Lock, Lock.opportunity_id == Opportunity.id).where(Lock.user_id == user.id).order_by(Lock.created_at.desc()).limit(500)
-    )
-    items = list(result.all())
+@router.get("/locker", response_model=OpportunityPage)
+async def locker(page: PageParams = Depends(), user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> OpportunityPage:
+    query = select(Opportunity).join(Lock, Lock.opportunity_id == Opportunity.id).where(Lock.user_id == user.id).order_by(Lock.created_at.desc(), Opportunity.id)
+    items, next_offset, total = await paginate(db, query, page)
     profile = await db.scalar(select(RunnerProfile).where(RunnerProfile.user_id == user.id))
     organisations = await load_organisations(db, items)
-    return [opportunity_payload(item, fit=fit_details(profile, item), is_locked=True, organisation=organisations.get(item.organisation_id or "")) for item in items]
+    return OpportunityPage(items=[opportunity_payload(item, fit=fit_details(profile, item), is_locked=True, organisation=organisations.get(item.organisation_id or "")) for item in items], next_offset=next_offset, total=total)
 
 
 @router.delete("/opportunities/{opportunity_id}/lock", status_code=204)

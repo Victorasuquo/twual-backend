@@ -30,6 +30,7 @@ from ..models import (
     WatchSession,
 )
 from ..quota import LAGOS, lagos_today
+from ..text_safety import like_pattern
 
 router = APIRouter()
 
@@ -191,8 +192,8 @@ async def list_customers(
     elif status == "deleted":
         query = query.where(User.deleted_at.is_not(None))
     if q:
-        term = f"%{q.strip().lower()}%"
-        query = query.where(or_(func.lower(User.email).like(term), func.lower(User.full_name).like(term), func.lower(RunnerProfile.location).like(term)))
+        term = like_pattern(q.lower())  # the admin's % and _ match literally
+        query = query.where(or_(func.lower(User.email).like(term, escape="\\"), func.lower(User.full_name).like(term, escape="\\"), func.lower(RunnerProfile.location).like(term, escape="\\")))
     if plan == "pro":
         query = query.where(_pro_exists())
     elif plan == "free":
@@ -201,7 +202,7 @@ async def list_customers(
         query = query.where(User.created_at >= _lagos_day_start({"today": 0, "7d": 6, "30d": 29}[joined]))
     if country:
         name = country.strip()
-        query = query.where(or_(func.lower(RunnerProfile.location).like(f"%, {name.lower()}"), func.lower(RunnerProfile.location) == name.lower(),
+        query = query.where(or_(func.lower(RunnerProfile.location).like("%, " + name.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"), escape="\\"), func.lower(RunnerProfile.location) == name.lower(),
                                 *([RunnerProfile.location.in_(taxonomy.NIGERIAN_STATES)] if name.lower() == "nigeria" else [])))
 
     total = await db.scalar(select(func.count()).select_from(query.with_only_columns(User.id).subquery())) or 0

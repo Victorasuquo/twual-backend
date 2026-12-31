@@ -1,14 +1,23 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, field_validator
 
 from . import taxonomy
+from .text_safety import DisplayName, PersonName, SafeEmail, free_text
+
+
+def _single_line(value: str | None) -> str | None:
+    return free_text(value) if isinstance(value, str) else value
+
+
+def _multi_line(value: str | None) -> str | None:
+    return free_text(value, multiline=True) if isinstance(value, str) else value
 
 
 class RegisterRequest(BaseModel):
-    email: EmailStr
-    full_name: str = Field(min_length=2, max_length=160)
+    email: SafeEmail
+    full_name: PersonName
     password: str = Field(min_length=8, max_length=128)
     accept_terms: bool = Field(default=False, validate_default=True)
 
@@ -21,12 +30,12 @@ class RegisterRequest(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    email: EmailStr
+    email: SafeEmail
     password: str = Field(max_length=128)
 
 
 class PasswordResetRequest(BaseModel):
-    email: EmailStr
+    email: SafeEmail
 
 
 class PasswordResetConfirm(BaseModel):
@@ -65,6 +74,7 @@ class ActionTokenRequest(BaseModel):
 
 
 class MoveRequest(BaseModel):
+    _clean_multi = field_validator('notes', check_fields=False)(_multi_line)
     status: str = Field(default="planned", pattern="^(planned|started|submitted|landed|withdrawn)$")
     notes: str | None = Field(default=None, max_length=2000)
 
@@ -109,6 +119,7 @@ class MoveResponse(MoveRequest):
 
 
 class TrailUpdate(BaseModel):
+    _clean_multi = field_validator('notes', check_fields=False)(_multi_line)
     """PATCH /trail/{opportunity_id}: only the fields sent are changed. remind_at null clears it."""
 
     status: str | None = Field(default=None, pattern="^(planned|started|submitted|landed|withdrawn)$")
@@ -323,6 +334,8 @@ class OnboardingUpdate(BaseModel):
 
 
 class OpportunityCreate(BaseModel):
+    _clean_multi = field_validator('summary', check_fields=False)(_multi_line)
+    _clean_single = field_validator('title', 'location', 'category', check_fields=False)(_single_line)
     title: str = Field(min_length=5, max_length=240)
     summary: str = Field(min_length=20)
     category: str
@@ -380,7 +393,9 @@ class LineResponse(BaseModel):
 
 
 class OrganisationCreate(BaseModel):
-    name: str = Field(min_length=2, max_length=180)
+    _clean_multi = field_validator('description', check_fields=False)(_multi_line)
+    _clean_single = field_validator('country', 'organisation_type', check_fields=False)(_single_line)
+    name: DisplayName
     organisation_type: str = Field(min_length=2, max_length=80)
     website: AnyHttpUrl | None = None
     description: str | None = Field(default=None, max_length=2000)
@@ -388,7 +403,7 @@ class OrganisationCreate(BaseModel):
 
 
 class IngestionSourceCreate(BaseModel):
-    name: str = Field(min_length=2, max_length=180)
+    name: DisplayName
     source_url: AnyHttpUrl
     source_type: str = Field(default="official_web", pattern="^(official_web|rss|api|manual)$")
 
@@ -452,7 +467,9 @@ class SheetSyncRowResponse(BaseModel):
 
 
 class SheetSyncRunDetailResponse(SheetSyncRunResponse):
-    rows: list[SheetSyncRowResponse] = Field(default_factory=list)
+    rows: list[SheetSyncRowResponse] = Field(default_factory=list)  # first page (20); more from /rows
+    rows_next_offset: int | None = None
+    pending_rows: int = 0  # rows still waiting for a decision, across every page
 
 
 class TrustReportCreate(BaseModel):
@@ -476,11 +493,13 @@ class OrganisationEvidenceCreate(BaseModel):
 
 
 class OrganisationInviteCreate(BaseModel):
-    email: EmailStr
+    email: SafeEmail
     role: str = Field(default="editor", pattern="^(owner|admin|editor|analyst)$")
 
 
 class SourceOpportunityUpdate(BaseModel):
+    _clean_multi = field_validator('summary', check_fields=False)(_multi_line)
+    _clean_single = field_validator('title', 'location', 'category', check_fields=False)(_single_line)
     title: str | None = Field(default=None, min_length=5, max_length=240)
     summary: str | None = Field(default=None, min_length=20)
     category: str | None = None
@@ -656,6 +675,8 @@ REEL_TAG_PATTERN = r"^[\w][\w \-&/+.']{0,39}$"
 
 
 class ReelSubmit(BaseModel):
+    _clean_multi = field_validator('caption', check_fields=False)(_multi_line)
+    _clean_single = field_validator('title', check_fields=False)(_single_line)
     url: str = Field(min_length=8, max_length=800)
     title: str | None = Field(default=None, min_length=2, max_length=240)
     caption: str | None = Field(default=None, max_length=2200)
@@ -669,6 +690,8 @@ class AdminReelSubmit(ReelSubmit):
 
 
 class ReelUpdate(BaseModel):
+    _clean_multi = field_validator('caption', check_fields=False)(_multi_line)
+    _clean_single = field_validator('title', check_fields=False)(_single_line)
     title: str | None = Field(default=None, min_length=2, max_length=240)
     caption: str | None = Field(default=None, max_length=2200)
     orientation: str | None = Field(default=None, pattern="^(portrait|landscape)$")
@@ -794,12 +817,14 @@ SLUG_PATTERN = r"^[a-z0-9](?:[a-z0-9-]{1,58}[a-z0-9])$"
 
 class OrganisationUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    name: str | None = Field(default=None, min_length=2, max_length=180)
+    _clean_multi = field_validator('description', check_fields=False)(_multi_line)
+    _clean_single = field_validator('country', 'organisation_type', check_fields=False)(_single_line)
+    name: DisplayName | None = None
     organisation_type: str | None = Field(default=None, min_length=2, max_length=80)
     description: str | None = Field(default=None, max_length=2000)
     website: AnyHttpUrl | None = None
     country: str | None = Field(default=None, max_length=120)
-    contact_email: EmailStr | None = None
+    contact_email: SafeEmail | None = None
     socials: dict[str, AnyHttpUrl] | None = None
     slug: str | None = Field(default=None, pattern=SLUG_PATTERN)
 
@@ -834,8 +859,8 @@ class SponsoredUpdate(BaseModel):
 
 
 class AdminOrganisationCreate(OrganisationCreate):
-    owner_email: EmailStr
-    contact_email: EmailStr | None = None
+    owner_email: SafeEmail
+    contact_email: SafeEmail | None = None
     verify: bool = False
 
 
@@ -863,3 +888,22 @@ class CollectionUpdate(BaseModel):
 
 class CollectionItemsUpdate(BaseModel):
     opportunity_ids: list[str] = Field(max_length=200)
+
+
+class OpportunityPage(BaseModel):
+    items: list[OpportunityResponse]
+    next_offset: int | None = None
+    total: int | None = None
+    status_counts: dict[str, int] | None = None  # every post by status (Source portal), not just this page
+
+
+class IngestionCandidatePage(BaseModel):
+    items: list[IngestionCandidateResponse]
+    next_offset: int | None = None
+    total: int | None = None
+
+
+class SheetSyncRowPage(BaseModel):
+    items: list[SheetSyncRowResponse]
+    next_offset: int | None = None
+    total: int | None = None

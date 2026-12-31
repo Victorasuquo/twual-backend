@@ -48,6 +48,7 @@ from ..schemas import (
     ActionTokenRequest,
     MemberRoleUpdate,
     OpportunityCreate,
+    OpportunityPage,
     OpportunityResponse,
     OrganisationCreate,
     OrganisationEvidenceCreate,
@@ -63,8 +64,10 @@ from ..storage import (
 )
 from .common import (
     FREE_EMAIL_DOMAINS,
+    PageParams,
     is_expired,
     opportunity_payload,
+    paginate,
 )
 
 router = APIRouter()
@@ -272,11 +275,24 @@ async def upload_source_banner(source_id: str, file: UploadFile = File(...), use
     return await _upload_image(source_id, "banner", file, user, db)
 
 
-@router.get("/sources/{source_id}/opportunities", response_model=list[OpportunityResponse])
-async def source_opportunities(source_id: str, user: User = Depends(current_user), db: AsyncSession = Depends(get_db)) -> list[OpportunityResponse]:
+@router.get("/sources/{source_id}/opportunities", response_model=OpportunityPage)
+async def source_opportunities(
+    source_id: str,
+    status: str | None = Query(default=None, pattern="^(draft|pending_review|published|rejected|paused|expired)$"),
+    page: PageParams = Depends(),
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+) -> OpportunityPage:
     await org_access(db, source_id, user)
-    result = await db.scalars(select(Opportunity).where(Opportunity.organisation_id == source_id).order_by(Opportunity.created_at.desc()))
-    return [opportunity_payload(item) for item in result.all()]
+    query = select(Opportunity).where(Opportunity.organisation_id == source_id)
+    if status:
+        query = query.where(Opportunity.status == status)
+    query = query.order_by(Opportunity.created_at.desc(), Opportunity.id)
+    rows, next_offset, total = await paginate(db, query, page)
+    counts = {str(getattr(status, "value", status)): count for status, count in (await db.execute(
+        select(Opportunity.status, func.count()).where(Opportunity.organisation_id == source_id).group_by(Opportunity.status)
+    )).all()}
+    return OpportunityPage(items=[opportunity_payload(item) for item in rows], next_offset=next_offset, total=total, status_counts=counts)
 
 
 @router.post("/sources/{source_id}/evidence", status_code=201)
@@ -463,7 +479,14 @@ async def source_analytics(source_id: str, user: User = Depends(current_user), d
     totals["unique_viewers"] = await db.scalar(
         select(func.count(distinct(OpportunityView.user_id))).where(OpportunityView.opportunity_id.in_(org_opportunities))
     ) or 0
-    return {"organisation_id": source_id, "totals": totals, "by_opportunity": by_opportunity}
+    # Counts by status and the 8 most-viewed posts, so the overview never needs the full post list.
+    status_counts = {str(status.value if hasattr(status, "value") else status): count for status, count in (await db.execute(
+        select(Opportunity.status, func.count()).where(Opportunity.organisation_id == source_id).group_by(Opportunity.status)
+    )).all()}
+    top_ids = [item_id for item_id, _ in sorted(by_opportunity.items(), key=lambda pair: pair[1].get("views", 0), reverse=True)[:8]]
+    found = {row.id: row for row in (await db.execute(select(Opportunity.id, Opportunity.title, Opportunity.status).where(Opportunity.id.in_(top_ids), Opportunity.organisation_id == source_id))).all()} if top_ids else {}
+    top = [{"id": item_id, "title": found[item_id].title, "status": str(getattr(found[item_id].status, "value", found[item_id].status)), "stats": by_opportunity[item_id]} for item_id in top_ids if item_id in found]
+    return {"organisation_id": source_id, "totals": totals, "by_opportunity": by_opportunity, "status_counts": status_counts, "top": top}
 
 
 @router.post("/sources/{source_id}/opportunities/{opportunity_id}/media", status_code=201)

@@ -57,7 +57,7 @@ def test_sixth_distinct_opportunity_is_a_teaser(monkeypatch) -> None:
         assert client.post(f"/api/v1/opportunities/{full[1]['id']}/lock", headers=headers).status_code == 201
         assert client.post(f"/api/v1/opportunities/{full[1]['id']}/lock", headers=headers).status_code == 201  # idempotent
         locker = client.get("/api/v1/locker", headers=headers).json()
-        assert [item["id"] for item in locker] == [full[1]["id"]]
+        assert [item["id"] for item in locker["items"]] == [full[1]["id"]]
 
 
 def test_new_lagos_day_resets_and_earlier_views_still_allow_locking(monkeypatch) -> None:

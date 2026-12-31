@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..db import get_db
@@ -24,7 +24,7 @@ from ..models import (
     User,
 )
 from ..quota import is_pro, lagos_today
-from .common import is_expired, opportunity_payload
+from .common import MAX_PAGE, PageParams, is_expired, opportunity_payload
 
 router = APIRouter()
 
@@ -40,11 +40,18 @@ async def optional_user(credentials: HTTPAuthorizationCredentials | None = Depen
         return None
 
 
-async def collection_opportunities(db: AsyncSession, collection_id: str, *, public: bool) -> list[Opportunity]:
-    rows = await db.execute(select(Opportunity).join(CollectionItem, CollectionItem.opportunity_id == Opportunity.id).where(CollectionItem.collection_id == collection_id).order_by(CollectionItem.position.asc()))
-    items = list(rows.scalars().all())
+ADMIN_COLLECTION_CAP = 200  # the admin editor reorders a whole collection; curated lists are short
+
+
+async def collection_opportunities(db: AsyncSession, collection_id: str, *, public: bool, offset: int = 0, limit: int | None = None) -> list[Opportunity]:
+    """A collection's opportunities in order. Public reads are filtered in SQL and paged (max 20)."""
+    query = select(Opportunity).join(CollectionItem, CollectionItem.opportunity_id == Opportunity.id).where(CollectionItem.collection_id == collection_id)
     if public:
-        items = [item for item in items if item.status == OpportunityStatus.PUBLISHED and not (item.deadline and is_expired(item.deadline))]
+        query = query.where(Opportunity.status == OpportunityStatus.PUBLISHED, or_(Opportunity.deadline.is_(None), Opportunity.deadline > datetime.now(timezone.utc)))
+    query = query.order_by(CollectionItem.position.asc(), Opportunity.id).offset(offset).limit(min(limit, MAX_PAGE + 1) if limit else ADMIN_COLLECTION_CAP)
+    items = list((await db.scalars(query)).all())
+    if public:
+        items = [item for item in items if not (item.deadline and is_expired(item.deadline))]
     return items
 
 
@@ -64,8 +71,14 @@ def teaser_item(item: Opportunity) -> dict:
     return payload
 
 
-def collection_payload(collection: Collection, items: list[dict]) -> dict:
-    return {"id": collection.id, "slug": collection.slug, "title": collection.title, "description": collection.description, "kind": collection.kind, "published": collection.published, "starts_at": collection.starts_at, "ends_at": collection.ends_at, "items": items}
+def collection_payload(collection: Collection, items: list[dict], next_offset: int | None = None) -> dict:
+    return {"id": collection.id, "slug": collection.slug, "title": collection.title, "description": collection.description, "kind": collection.kind, "published": collection.published, "starts_at": collection.starts_at, "ends_at": collection.ends_at, "items": items, "next_offset": next_offset}
+
+
+async def _public_page(db: AsyncSession, collection: Collection, user: User | None, page: PageParams) -> dict:
+    items = await collection_opportunities(db, collection.id, public=True, offset=page.offset, limit=page.limit + 1)
+    next_offset = page.offset + page.limit if len(items) > page.limit else None
+    return collection_payload(collection, await _public_items(db, items[: page.limit], user), next_offset)
 
 
 def _in_window(collection: Collection, now: datetime) -> bool:
@@ -95,16 +108,14 @@ async def public_collections(kind: str | None = Query(default=None, pattern="^(b
     now = datetime.now(timezone.utc)
     collections = [item for item in (await db.scalars(query)).all() if _in_window(item, now)]
     result = []
-    for collection in collections[:50]:
-        items = await collection_opportunities(db, collection.id, public=True)
-        result.append(collection_payload(collection, await _public_items(db, items, user)))
+    for collection in collections[:20]:
+        result.append(await _public_page(db, collection, user, PageParams(offset=0, limit=MAX_PAGE)))
     return result
 
 
 @router.get("/collections/{slug}")
-async def public_collection(slug: str, user: User | None = Depends(optional_user), db: AsyncSession = Depends(get_db)) -> dict:
+async def public_collection(slug: str, page: PageParams = Depends(), user: User | None = Depends(optional_user), db: AsyncSession = Depends(get_db)) -> dict:
     collection = await db.scalar(select(Collection).where(Collection.slug == slug, Collection.published.is_(True)))
     if not collection or not _in_window(collection, datetime.now(timezone.utc)):
         raise HTTPException(status_code=404, detail="Collection not found")
-    items = await collection_opportunities(db, collection.id, public=True)
-    return collection_payload(collection, await _public_items(db, items, user))
+    return await _public_page(db, collection, user, page)

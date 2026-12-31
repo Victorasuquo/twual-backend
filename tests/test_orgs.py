@@ -288,7 +288,7 @@ def test_admin_opportunity_review_and_sponsored() -> None:
         base = f"{API}/sources/{org['id']}"
         first = client.post(f"{base}/opportunities", json=OPPORTUNITY, headers=owner["headers"]).json()
         client.post(f"{base}/opportunities/{first['id']}/submit", headers=owner["headers"])
-        assert first["id"] in {item["id"] for item in client.get(f"{API}/admin/reviews", headers=admin["headers"]).json()}
+        assert first["id"] in {item["id"] for item in client.get(f"{API}/admin/reviews", headers=admin["headers"]).json()["items"]}
         assert client.post(f"{API}/admin/opportunities/{first['id']}/reject", json={"reason": "x"}, headers=admin["headers"]).status_code == 422
         rejected = client.post(f"{API}/admin/opportunities/{first['id']}/reject", json={"reason": "The application link is broken"}, headers=admin["headers"])
         assert rejected.status_code == 200 and rejected.json()["status"] == "rejected"

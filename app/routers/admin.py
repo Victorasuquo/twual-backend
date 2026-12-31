@@ -76,11 +76,14 @@ from ..schemas import (
     CollectionCreate,
     CollectionItemsUpdate,
     CollectionUpdate,
+    IngestionCandidatePage,
     IngestionCandidateResponse,
     IngestionSourceCreate,
+    OpportunityPage,
     OpportunityResponse,
     ReasonRequest,
     SheetSyncConfigResponse,
+    SheetSyncRowPage,
     SheetSyncRunDetailResponse,
     SheetSyncRunResponse,
     SponsoredUpdate,
@@ -90,10 +93,14 @@ from ..schemas import (
 )
 from ..sheet_sync import candidate_fields, fetch_public_csv, parse_csv, public_csv_url
 from ..storage import uses_remote_storage
+from ..text_safety import like_pattern
 from .collections import collection_opportunities, collection_payload, full_item
 from .common import (
+    MAX_PAGE,
+    PageParams,
     is_expired,
     opportunity_payload,
+    paginate,
     publish_ingestion_candidate,
     sheet_sync_row_payload,
     sheet_sync_run_payload,
@@ -273,10 +280,31 @@ async def list_twual_open_seats(_: User = Depends(admin_user), db: AsyncSession 
     return [{"id": item.id, "sponsor": item.sponsor, "total_seats": item.total_seats, "allocated_seats": item.allocated_seats, "status": item.status} for item in result.all()]
 
 
-@router.get("/admin/reviews")
-async def reviews(_: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> list[OpportunityResponse]:
-    result = await db.scalars(select(Opportunity).where(Opportunity.status == OpportunityStatus.PENDING_REVIEW).order_by(Opportunity.created_at.asc()))
-    return [opportunity_payload(item) for item in result.all()]
+@router.get("/admin/reviews", response_model=OpportunityPage)
+async def reviews(page: PageParams = Depends(), _: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> OpportunityPage:
+    query = select(Opportunity).where(Opportunity.status == OpportunityStatus.PENDING_REVIEW).order_by(Opportunity.created_at.asc(), Opportunity.id)
+    rows, next_offset, total = await paginate(db, query, page)
+    return OpportunityPage(items=[opportunity_payload(item) for item in rows], next_offset=next_offset, total=total)
+
+
+@router.get("/admin/opportunities", response_model=OpportunityPage)
+async def admin_opportunities(
+    status: str = Query(default="published", pattern="^(published|pending_review|rejected|paused|expired|all)$"),
+    q: str | None = Query(default=None, max_length=120),
+    page: PageParams = Depends(),
+    _: User = Depends(admin_user),
+    db: AsyncSession = Depends(get_db),
+) -> OpportunityPage:
+    """Admin catalogue, 20 at a time, newest first, with an optional title/organisation search."""
+    query = select(Opportunity)
+    if status != "all":
+        query = query.where(Opportunity.status == status)
+    if q and q.strip():
+        pattern = like_pattern(q)
+        query = query.where(Opportunity.title.ilike(pattern, escape="\\") | Opportunity.category.ilike(pattern, escape="\\") | Opportunity.location.ilike(pattern, escape="\\"))
+    query = query.order_by(Opportunity.created_at.desc(), Opportunity.id)
+    rows, next_offset, total = await paginate(db, query, page)
+    return OpportunityPage(items=[opportunity_payload(item) for item in rows], next_offset=next_offset, total=total)
 
 
 @router.post("/admin/ingestion/sources", status_code=201)
@@ -333,10 +361,11 @@ async def run_ingestion(source_id: str, user: User = Depends(admin_user), db: As
     return IngestionCandidateResponse.model_validate(candidate)
 
 
-@router.get("/admin/ingestion/candidates", response_model=list[IngestionCandidateResponse])
-async def ingestion_candidates(_: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> list[IngestionCandidateResponse]:
-    result = await db.scalars(select(IngestionCandidate).where(IngestionCandidate.status == "pending_review").order_by(IngestionCandidate.fetched_at.asc()))
-    return [IngestionCandidateResponse.model_validate(item) for item in result.all()]
+@router.get("/admin/ingestion/candidates", response_model=IngestionCandidatePage)
+async def ingestion_candidates(page: PageParams = Depends(), _: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> IngestionCandidatePage:
+    query = select(IngestionCandidate).where(IngestionCandidate.status == "pending_review").order_by(IngestionCandidate.fetched_at.asc(), IngestionCandidate.id)
+    rows, next_offset, total = await paginate(db, query, page)
+    return IngestionCandidatePage(items=[IngestionCandidateResponse.model_validate(item) for item in rows], next_offset=next_offset, total=total)
 
 
 @router.get("/admin/sheet-sync/config", response_model=SheetSyncConfigResponse)
@@ -363,8 +392,24 @@ async def sheet_sync_run_detail(run_id: str, _: User = Depends(admin_user), db: 
     run = await db.get(SheetSyncRun, run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Sheet sync run not found")
-    rows = await db.scalars(select(SheetSyncRow).where(SheetSyncRow.run_id == run_id).order_by(SheetSyncRow.row_number.asc()))
-    return SheetSyncRunDetailResponse(**sheet_sync_run_payload(run).model_dump(), rows=[sheet_sync_row_payload(row) for row in rows.all()])
+    return await _run_detail(db, run)
+
+
+async def _run_detail(db: AsyncSession, run: SheetSyncRun) -> SheetSyncRunDetailResponse:
+    """The run's summary plus its first 20 rows; the rest come from /rows as the admin scrolls."""
+    query = select(SheetSyncRow).where(SheetSyncRow.run_id == run.id).order_by(SheetSyncRow.row_number.asc(), SheetSyncRow.id)
+    rows, next_offset, _ = await paginate(db, query, PageParams(offset=0, limit=MAX_PAGE), count=False)
+    pending = await db.scalar(select(func.count(SheetSyncRow.id)).where(SheetSyncRow.run_id == run.id, SheetSyncRow.status == "pending_review")) or 0
+    return SheetSyncRunDetailResponse(**sheet_sync_run_payload(run).model_dump(), rows=[sheet_sync_row_payload(row) for row in rows], rows_next_offset=next_offset, pending_rows=pending)
+
+
+@router.get("/admin/sheet-sync/runs/{run_id}/rows", response_model=SheetSyncRowPage)
+async def sheet_sync_run_rows(run_id: str, page: PageParams = Depends(), _: User = Depends(admin_user), db: AsyncSession = Depends(get_db)) -> SheetSyncRowPage:
+    if not await db.get(SheetSyncRun, run_id):
+        raise HTTPException(status_code=404, detail="Sheet sync run not found")
+    query = select(SheetSyncRow).where(SheetSyncRow.run_id == run_id).order_by(SheetSyncRow.row_number.asc(), SheetSyncRow.id)
+    rows, next_offset, total = await paginate(db, query, page)
+    return SheetSyncRowPage(items=[sheet_sync_row_payload(row) for row in rows], next_offset=next_offset, total=total)
 
 
 @router.post("/admin/sheet-sync/sync", response_model=SheetSyncRunDetailResponse, status_code=201)
@@ -483,8 +528,7 @@ async def sync_public_opportunity_sheet(user: User = Depends(admin_user), db: As
     run.completed_at = datetime.now(timezone.utc)
     db.add(AuditLog(actor_id=user.id, action="sheet_sync.completed", entity_type="sheet_sync_run", entity_id=run.id, metadata_json={"rows": run.total_rows, "candidates": run.candidate_rows, "rejected": run.rejected_rows, "duplicates": run.duplicate_rows}))
     await db.commit()
-    rows = await db.scalars(select(SheetSyncRow).where(SheetSyncRow.run_id == run.id).order_by(SheetSyncRow.row_number.asc()))
-    return SheetSyncRunDetailResponse(**sheet_sync_run_payload(run).model_dump(), rows=[sheet_sync_row_payload(row) for row in rows.all()])
+    return await _run_detail(db, run)
 
 
 @router.post("/admin/sheet-sync/rows/{row_id}/publish", response_model=OpportunityResponse)
@@ -634,7 +678,7 @@ async def _collection_or_404(db: AsyncSession, collection_id: str) -> Collection
 
 
 async def _admin_collection_payload(db: AsyncSession, collection: Collection) -> dict:
-    items = await collection_opportunities(db, collection.id, public=False)
+    items = await collection_opportunities(db, collection.id, public=False)  # capped at 200 in the query
     return collection_payload(collection, [full_item(item) for item in items])
 
 

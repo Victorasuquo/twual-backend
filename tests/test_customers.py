@@ -45,7 +45,7 @@ def test_customer_metrics_list_and_detail(monkeypatch) -> None:
     install_quota(monkeypatch)
     with TestClient(app) as client:
         admin = _admin(client)
-        token = uuid4().hex[:8]
+        token = "".join(chr(97 + int(c, 16)) for c in uuid4().hex[:8])  # letters only: names refuse digits
         ada_headers, ada = register(client, f"Ada {token}")
         _, bola = register(client, f"Bola {token}")
         _profile(client, ada, "Lagos, Nigeria", ["scholarship"])

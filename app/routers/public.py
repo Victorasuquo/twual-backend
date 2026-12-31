@@ -37,7 +37,7 @@ from ..schemas import (
 )
 from ..site_metrics import is_stale, refresh_if_due, site_metrics
 from ..storage import public_url
-from .common import opportunity_payload
+from .common import MAX_PAGE, PageParams, opportunity_payload, paginate
 
 router = APIRouter()
 
@@ -245,6 +245,51 @@ PUBLIC_ORG_FIELDS = (
 )
 
 
+def _org_opportunities(org: Organisation):
+    from datetime import datetime, timezone
+
+    from sqlalchemy import or_
+
+    from ..models import OpportunitySubmission
+
+    now = datetime.now(timezone.utc)
+    submitted = select(OpportunitySubmission.opportunity_id).where(OpportunitySubmission.organisation_id == org.id)
+    return (
+        select(Opportunity)
+        .where(Opportunity.status == OpportunityStatus.PUBLISHED)
+        .where(or_(Opportunity.organisation_id == org.id, Opportunity.id.in_(submitted)))
+        .where(or_(Opportunity.deadline.is_(None), Opportunity.deadline > now))
+        .order_by(Opportunity.deadline.is_(None), Opportunity.deadline, Opportunity.created_at.desc(), Opportunity.id)
+    )
+
+
+def _org_card(item: Opportunity) -> dict:
+    # Teaser cards only: the full listing (and its share code) costs a quota view in the app.
+    return {
+        "id": item.id, "title": item.title, "category": item.category, "location": item.location,
+        "deadline": item.deadline.isoformat() if item.deadline else None,
+        "summary": _clip(item.summary or "", 160), "locked": True,
+    }
+
+
+async def _public_org(db: AsyncSession, slug: str) -> Organisation:
+    if not SLUG.match(slug):
+        raise _not_found("Organisation not found")
+    org = await db.scalar(select(Organisation).where(Organisation.slug == slug))
+    if not org or org.status != "active":
+        raise _not_found("Organisation not found")
+    return org
+
+
+@router.get("/public/orgs/{slug}/opportunities")
+async def public_org_opportunities(slug: str, response: Response, page: PageParams = Depends(), db: AsyncSession = Depends(get_db)) -> dict:
+    """The next 20 of an organisation's open opportunities, as teaser cards."""
+    org = await _public_org(db, slug)
+    rows, next_offset, total = await paginate(db, _org_opportunities(org), page)
+    response.headers["Cache-Control"] = "public, max-age=120"
+    return {"items": [_org_card(item) for item in rows], "next_offset": next_offset, "total": total}
+
+
 @router.get("/public/orgs/{slug}")
 async def public_org_profile(slug: str, response: Response, db: AsyncSession = Depends(get_db)) -> dict:
     """Logged-out organisation profile: public fields, open opportunities and published reels.
@@ -252,39 +297,21 @@ async def public_org_profile(slug: str, response: Response, db: AsyncSession = D
     Pending, rejected and suspended organisations are not public (404), so an org only gets a
     public page once Trustcore has accepted it.
     """
-    from datetime import datetime, timezone
 
-    from sqlalchemy import or_
 
-    from ..models import OpportunitySubmission
     from ..orgs import org_payload
     from ..reels import build_reel_payloads
 
-    if not SLUG.match(slug):
-        raise _not_found("Organisation not found")
-    org = await db.scalar(select(Organisation).where(Organisation.slug == slug))
-    if not org or org.status != "active":
-        raise _not_found("Organisation not found")
-    now = datetime.now(timezone.utc)
-    submitted = select(OpportunitySubmission.opportunity_id).where(OpportunitySubmission.organisation_id == org.id)
-    opportunities = (await db.scalars(
-        select(Opportunity)
-        .where(Opportunity.status == OpportunityStatus.PUBLISHED)
-        .where(or_(Opportunity.organisation_id == org.id, Opportunity.id.in_(submitted)))
-        .where(or_(Opportunity.deadline.is_(None), Opportunity.deadline > now))
-        .order_by(Opportunity.deadline.is_(None), Opportunity.deadline, Opportunity.created_at.desc())
-        .limit(60)
-    )).all()
+    org = await _public_org(db, slug)
+    rows, next_offset, total = await paginate(db, _org_opportunities(org), PageParams(offset=0, limit=MAX_PAGE))
     reels = (await db.scalars(
         visible_reels_query().where(Reel.organisation_id == org.id).order_by(Reel.published_at.desc()).limit(30)
     )).all()
     body = {key: value for key, value in org_payload(org).items() if key in PUBLIC_ORG_FIELDS}
     # Teaser cards only: the full listing (and its share code) costs a quota view in the app.
-    body["opportunities"] = [{
-        "id": item.id, "title": item.title, "category": item.category, "location": item.location,
-        "deadline": item.deadline.isoformat() if item.deadline else None,
-        "summary": _clip(item.summary or "", 160), "locked": True,
-    } for item in opportunities]
+    body["opportunities"] = [_org_card(item) for item in rows]
+    body["opportunities_next_offset"] = next_offset
+    body["opportunities_total"] = total
     body["reels"] = [reel.model_dump(mode="json") for reel in await build_reel_payloads(db, list(reels))]
     response.headers["Cache-Control"] = "public, max-age=120"
     return body

@@ -5,8 +5,9 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import (
     HTTPException,
+    Query,
 )
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import (
@@ -326,3 +327,23 @@ async def record_line_event(opportunity_id: str, event_type: str, user: User, db
 def fit_reason(profile: RunnerProfile | None, item: Opportunity, score: int | None = None) -> str:
     """Kept for existing callers; the reason now comes from the taxonomy-aware ranker."""
     return fit_details(profile, item).reason
+
+
+# --- Pagination -------------------------------------------------------------------------------------
+# No list endpoint returns more than MAX_PAGE rows per request: the app asks for the next page as the
+# user scrolls. This keeps one request from pulling the whole catalogue.
+MAX_PAGE = 20
+
+
+class PageParams:
+    def __init__(self, offset: int = Query(default=0, ge=0, le=100_000), limit: int = Query(default=MAX_PAGE, ge=1, le=MAX_PAGE)) -> None:
+        self.offset = offset
+        self.limit = limit
+
+
+async def paginate(db: AsyncSession, query, page: PageParams, *, count: bool = True) -> tuple[list, int | None, int | None]:
+    """(rows, next_offset, total) for an ordered SELECT. Reads one extra row to know if more exist."""
+    rows = list((await db.scalars(query.offset(page.offset).limit(page.limit + 1))).all())
+    next_offset = page.offset + page.limit if len(rows) > page.limit else None
+    total = await db.scalar(select(func.count()).select_from(query.order_by(None).subquery())) if count else None
+    return rows[: page.limit], next_offset, total

@@ -40,6 +40,7 @@ from ..security import (
     verify_password,
     verify_password_or_dummy,
 )
+from ..text_safety import person_name, strict_email
 from .common import is_expired
 
 logger = logging.getLogger("twual.auth")
@@ -298,9 +299,22 @@ async def google_start(redirect: str | None = None, db: AsyncSession = Depends(g
     return response
 
 
+def _google_name(raw: object, email: str) -> str:
+    """Google's display name, kept only if it is a plain name (no emoji or symbols)."""
+    for candidate in (str(raw or ""), email.split("@", 1)[0].replace(".", " ").replace("_", " ")):
+        try:
+            return person_name(candidate)
+        except ValueError:
+            continue
+    return "Twual Runner"
+
+
 async def _google_user(db: AsyncSession, claims: dict) -> User:
     sub = str(claims["sub"])
-    email = str(claims["email"]).strip().lower()
+    try:
+        email = strict_email(str(claims["email"]))
+    except ValueError:
+        raise google_oidc.GoogleAuthError("unsupported_email") from None
     user = await db.scalar(select(User).where(User.google_sub == sub))
     if user is None:
         user = await db.scalar(select(User).where(User.email == email))
@@ -317,7 +331,7 @@ async def _google_user(db: AsyncSession, claims: dict) -> User:
         raise google_oidc.GoogleAuthError("account_disabled")
     if user is None:
         now = _now()
-        name = str(claims.get("name") or email.split("@", 1)[0]).strip()[:160] or "Runner"
+        name = _google_name(claims.get("name"), email)
         user = User(email=email, full_name=name, google_sub=sub, email_verified=True, avatar_url=(str(claims["picture"])[:800] if claims.get("picture") else None), terms_accepted_at=now, privacy_accepted_at=now, token_version=0)
         db.add(user)
         await db.flush()
