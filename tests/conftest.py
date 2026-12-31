@@ -14,3 +14,4 @@ os.environ.setdefault("APP_ENV", "development")
 # Rate limits use a real Redis when one is running locally, which would make the suite
 # flaky; tests that exercise rate limiting enable it explicitly with a fake Redis.
 os.environ.setdefault("RATE_LIMIT_ENABLED", "false")
+os.environ["BILLING_COMPANY_NAME"] = "Lumicoria"  # tests assert the parent-company billing copy, whatever a local .env says

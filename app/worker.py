@@ -10,6 +10,7 @@ logged and counted, and the task then reports failure instead of a false "succes
 from __future__ import annotations
 
 import logging
+import ssl
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta, timezone
@@ -58,6 +59,10 @@ APPLICATION_BUCKETS = ((3, 3, 6), (7, 7, 13))  # (bucket, min days stale, max da
 DIGEST_SIZE = 5
 
 celery_app = Celery("twual", broker=get_settings().redis_url, backend=get_settings().redis_url)
+if get_settings().redis_url.startswith("rediss://"):
+    # TLS Redis (Upstash, ElastiCache): Celery refuses rediss:// unless certificate checking is stated.
+    celery_app.conf.broker_use_ssl = {"ssl_cert_reqs": ssl.CERT_REQUIRED}
+    celery_app.conf.redis_backend_use_ssl = {"ssl_cert_reqs": ssl.CERT_REQUIRED}
 celery_app.conf.update(
     task_serializer="json",
     accept_content=["json"],
