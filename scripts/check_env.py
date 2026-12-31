@@ -64,8 +64,10 @@ def static_checks() -> list[tuple[str, str, str]]:
         need("sslmode=require" in s.database_url, "DATABASE_URL", "uses TLS", "add ?sslmode=require to the end", WARN)
     need(s.mongodb_url.startswith(("mongodb://", "mongodb+srv://")), "MONGODB_URL", "set", "missing (Atlas -> Connect -> Drivers)")
     need(bool(s.redis_url) and not s.redis_url.startswith(("redis://localhost", "redis://127.0.0.1")), "REDIS_URL", "set", "missing or points at localhost")
-    if s.redis_url and not s.redis_url.startswith("rediss://"):
-        rows.append((WARN, "REDIS_URL", "not TLS: use rediss:// with ElastiCache in-transit encryption"))
+    if s.redis_url.startswith("redis://redis:"):
+        rows.append((OK, "REDIS_URL", "Redis on the server's private Docker network (docker-compose.prod.yml)"))
+    elif s.redis_url and not s.redis_url.startswith("rediss://"):
+        rows.append((WARN, "REDIS_URL", "not TLS: use rediss:// for a Redis outside this server"))
     need(not jwt_secret_is_weak(s.jwt_secret), "JWT_SECRET", "strong", "missing or weak (64+ random characters)")
     need(_is_https_url(s.frontend_url), "FRONTEND_URL", s.frontend_url, "must be an https address")
     need(_is_https_url(s.public_api_url), "PUBLIC_API_URL", s.public_api_url, "must be an https address")
