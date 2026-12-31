@@ -1,0 +1,76 @@
+# Production on one server (AWS Lightsail): Caddy (HTTPS) + API + worker + beat + Redis + ClamAV.
+# Postgres (Supabase), MongoDB (Atlas), files (R2) and email (Resend) are managed services outside it.
+#
+#   docker compose -f docker-compose.prod.yml up -d --build
+#
+# Settings come from .env.production on the server (never committed, never baked into the image).
+# Full steps: docs/deploy-lightsail.md
+x-app: &app
+  build: .
+  image: twual-backend:latest
+  env_file: .env.production
+  environment:
+    # Redis and ClamAV run on this server's private Docker network: not reachable from outside.
+    REDIS_URL: redis://redis:6379/0
+    CLAMAV_HOST: clamav
+    # Only Caddy (on the fixed network below) may set X-Forwarded-For, so rate limits see real visitors.
+    FORWARDED_ALLOW_IPS: 172.30.0.0/24
+  restart: unless-stopped
+  networks: [twual]
+  logging: { driver: json-file, options: { max-size: "20m", max-file: "5" } }
+
+services:
+  migrate:
+    <<: *app
+    command: ["migrate"]
+    restart: "no"
+  api:
+    <<: *app
+    command: ["api"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+  worker:
+    <<: *app
+    command: ["worker"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+  beat:
+    # Exactly one beat, or scheduled emails go out twice.
+    <<: *app
+    command: ["beat"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 5s, timeout: 5s, retries: 10 }
+    volumes: [redisdata:/data]
+    restart: unless-stopped
+    networks: [twual]
+  clamav:
+    # Needs ~1.5-2 GB RAM and a few minutes after start to load its virus database.
+    image: clamav/clamav:stable
+    volumes: [clamavdata:/var/lib/clamav]
+    restart: unless-stopped
+    networks: [twual]
+  caddy:
+    # Gets and renews the HTTPS certificate for api.twual.com automatically.
+    image: caddy:2-alpine
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddydata:/data", "caddyconfig:/config"]
+    depends_on: [api]
+    restart: unless-stopped
+    networks: [twual]
+
+networks:
+  twual:
+    ipam: { config: [{ subnet: 172.30.0.0/24 }] }
+
+volumes:
+  redisdata:
+  clamavdata:
+  caddydata:
+  caddyconfig:

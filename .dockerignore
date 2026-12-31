@@ -11,3 +11,5 @@ tests
 docs
 *.bak
 _migration_*
+.env.*
+!.env.example

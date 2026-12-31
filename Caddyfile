@@ -1,0 +1,12 @@
+# HTTPS in front of the API. The certificate is issued and renewed automatically once
+# api.twual.com points at this server and ports 80 and 443 are open.
+api.twual.com {
+	encode zstd gzip
+	request_body {
+		max_size 15MB
+	}
+	reverse_proxy api:8000 {
+		header_up X-Forwarded-Proto https
+	}
+	header -Server
+}
