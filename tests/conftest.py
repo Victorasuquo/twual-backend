@@ -15,3 +15,9 @@ os.environ.setdefault("APP_ENV", "development")
 # flaky; tests that exercise rate limiting enable it explicitly with a fake Redis.
 os.environ.setdefault("RATE_LIMIT_ENABLED", "false")
 os.environ["BILLING_COMPANY_NAME"] = "Lumicoria"  # tests assert the parent-company billing copy, whatever a local .env says
+
+# Never read the developer's .env: real keys there (storage, Google, payments) change behaviour.
+import app.config as _config
+
+_config.Settings.model_config["env_file"] = None
+_config.get_settings.cache_clear()

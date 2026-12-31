@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncGenerator
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
@@ -6,6 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.orm import DeclarativeBase
 
 from .config import get_settings
+
+logger = logging.getLogger(__name__)
 
 
 class Base(DeclarativeBase):
@@ -62,10 +65,14 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 async def init_db() -> None:
     from . import models  # noqa: F401
 
+    if not get_settings().uses_sqlite:
+        # Postgres (even from a laptop) is only ever built by `alembic upgrade head`. create_all here
+        # would make tables without an alembic_version row, and the next migration would then fail.
+        logger.info("database schema is managed by Alembic; run `alembic upgrade head` if it is new")
+        return
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
-        if connection.dialect.name == "sqlite":
-            await connection.run_sync(_add_missing_sqlite_columns)
+        await connection.run_sync(_add_missing_sqlite_columns)
 
 
 def _add_missing_sqlite_columns(connection) -> None:
