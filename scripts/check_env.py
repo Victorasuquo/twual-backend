@@ -138,9 +138,10 @@ async def connection_checks() -> list[tuple[str, str, str]]:
 
         async with httpx.AsyncClient(timeout=15) as client:
             response = await client.get("https://api.resend.com/domains", headers={"Authorization": f"Bearer {s.resend_api_key}"})
-        if response.status_code == 401:
+        restricted = "restricted to only send" in response.text.lower()
+        if response.status_code == 401 and not restricted:
             raise RuntimeError("API key rejected")
-        if response.status_code == 403:
+        if response.status_code == 403 or restricted:
             return "key works (sending-only key: cannot list domains, check them in the dashboard)"
         response.raise_for_status()
         domains = {item.get("name"): item.get("status") for item in response.json().get("data", [])}
