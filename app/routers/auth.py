@@ -18,7 +18,7 @@ from ..middleware import check_email_limit, client_ip, enforce_email_limit, reco
 
 LOGIN_ANY_IP_LIMIT = 50
 from ..models import ActionToken, OAuthState, RunnerProfile, User
-from ..notify import send_template
+from ..notify import send_template, send_welcome_once
 from ..schemas import (
     AcceptedResponse,
     ActionTokenRequest,
@@ -203,6 +203,7 @@ async def verify_email(payload: ActionTokenRequest, db: AsyncSession = Depends(g
         raise HTTPException(status_code=400, detail="Invalid or expired verification token")
     user.email_verified = True
     promote_if_admin(user)
+    await send_welcome_once(db, user)
     await db.commit()
     return {"status": "verified"}
 
@@ -372,6 +373,7 @@ async def google_callback(request: Request, code: str | None = None, state: str 
     if user.suspended_at is not None:
         await db.rollback()
         return _google_error("account_suspended")
+    await send_welcome_once(db, user)
     raw = secrets.token_urlsafe(32)
     record.exchange_code_hash = hash_token(raw)
     record.user_id = user.id

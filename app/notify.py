@@ -246,6 +246,19 @@ async def send_template(
     return delivery
 
 
+async def send_welcome_once(db: AsyncSession, user: User) -> EmailDelivery | None:
+    """Send the welcome email the first time an account has a verified address (Google sign-up, or
+    confirming the email after a password sign-up). Never twice: an earlier attempt that did not
+    fail counts as sent."""
+    already = await db.scalar(
+        select(EmailDelivery.id).where(EmailDelivery.user_id == user.id, EmailDelivery.template == "welcome", EmailDelivery.status != "failed").limit(1)
+    )
+    if already:
+        return None
+    link = get_settings().frontend_url.rstrip("/") + "/app"
+    return await send_template(db, user.email, "welcome", {"name": user.full_name, "link": link}, user=user)
+
+
 async def notify(
     db: AsyncSession,
     user: User,

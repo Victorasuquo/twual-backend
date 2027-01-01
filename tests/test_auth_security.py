@@ -565,3 +565,21 @@ def test_google_only_account_cannot_set_a_password_with_just_an_access_token(cli
     client.portal.call(drop_password)
     response = client.post("/api/v1/auth/change-password", headers=bearer(access), json={"new_password": "brand-new-pass-1"})
     assert response.status_code == 409
+
+
+def test_confirming_email_sends_one_welcome_email(client, settings, sent, monkeypatch) -> None:
+    from app import notify as notify_module
+
+    delivered: list[dict] = []
+
+    async def fake_resend(recipient, subject, html, **kwargs):
+        delivered.append({"to": recipient, "subject": subject})
+        return f"msg-{len(delivered)}", "sent"
+
+    monkeypatch.setattr(notify_module, "send_resend_email", fake_resend)
+    settings.set(expose_dev_tokens=True, frontend_url="https://twual.com")
+    address = email()
+    body = register(client, address)
+    assert not [item for item in delivered if item["to"] == address]  # no welcome before the address is proven
+    assert client.post("/api/v1/auth/verify-email", json={"token": body["verification_token"]}).status_code == 200
+    assert len([item for item in delivered if item["to"] == address]) == 1

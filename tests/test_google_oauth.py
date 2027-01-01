@@ -247,3 +247,20 @@ def test_rs256_verification_against_jwks_key(monkeypatch) -> None:
     forged = jwt.encode(claims_for("n-1"), "not-the-key-" * 4, algorithm="HS256")
     with pytest.raises(google_oidc.GoogleAuthError):
         google_oidc.verify_id_token(forged, "n-1")
+
+
+def test_google_sign_up_sends_one_welcome_email(client, google, monkeypatch) -> None:
+    from app import notify as notify_module
+
+    sent: list[dict] = []
+
+    async def fake_resend(recipient, subject, html, **kwargs):
+        sent.append({"to": recipient, "subject": subject})
+        return f"msg-{len(sent)}", "sent"
+
+    monkeypatch.setattr(notify_module, "send_resend_email", fake_resend)
+    address, sub = f"welcome-{uuid4()}@gmail.com", f"sub-{uuid4()}"
+    sign_in(client, google, email=address, sub=sub)
+    sign_in(client, google, email=address, sub=sub)  # signing in again must not send a second welcome
+    welcomes = [item for item in sent if item["to"] == address]
+    assert len(welcomes) == 1, sent
